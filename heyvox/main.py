@@ -329,6 +329,7 @@ def _maybe_restart_for_hotplug(devices, config, log, hud_send, ctx, cooldown):
 
 def _restart_for_hotplug_candidate(
     missed, log, hud_send, ctx, cooldown, excluded_devices=None, allow_bluetooth=False,
+    reason="hotplug",
 ) -> None:
     """Guarded DEF-104 restart for a named cache-miss candidate.
 
@@ -339,6 +340,11 @@ def _restart_for_hotplug_candidate(
     Bluetooth (DEF-147), never restart for an excluded virtual device
     (DEF-239), and never loop on a device that stays invisible even after a
     restart (marker cooldown).
+
+    ``reason`` "stale" / "stale-pin" (DEF-282): PortAudio does see the device,
+    but this process's probes of a live USB mic keep failing (zeros or -9986).
+    Same guards; only the log/HUD wording differs, and "stale-pin" re-issues
+    the user's menu pick to the restarted process.
     """
     # DEF-147: never self-restart for a Bluetooth mic. A BT-HFP device is
     # chronically "live in CoreAudio but absent from PortAudio" as it flaps
@@ -381,22 +387,36 @@ def _restart_for_hotplug_candidate(
         ts, dev = marker
         age = time.time() - ts
         if dev == missed and age < cooldown:
-            log(
-                f"MIC_HOTPLUG_MISSED: '{missed}' still absent from PortAudio "
-                f"{age:.0f}s after a restart — not looping (cooldown {cooldown:.0f}s)"
-            )
+            if reason.startswith("stale"):
+                log(
+                    f"MIC_STALE: '{missed}' still failing {age:.0f}s after a "
+                    f"restart — not looping (cooldown {cooldown:.0f}s)"
+                )
+            else:
+                log(
+                    f"MIC_HOTPLUG_MISSED: '{missed}' still absent from PortAudio "
+                    f"{age:.0f}s after a restart — not looping (cooldown {cooldown:.0f}s)"
+                )
             return
 
-    log(
-        f"MIC_HOTPLUG_MISSED: '{missed}' is live in CoreAudio but absent from "
-        f"PortAudio's cache (DEF-104 hotplug) — self-restarting to clear it"
-    )
+    if reason.startswith("stale"):
+        log(
+            f"MIC_STALE: '{missed}' is live in CoreAudio but this process's "
+            f"PortAudio keeps failing on it (DEF-282) — self-restarting to clear it"
+        )
+        _hud_text = f"Mic '{missed}' not responding — restarting"
+    else:
+        log(
+            f"MIC_HOTPLUG_MISSED: '{missed}' is live in CoreAudio but absent from "
+            f"PortAudio's cache (DEF-104 hotplug) — self-restarting to clear it"
+        )
+        _hud_text = f"New mic '{missed}' — restarting"
     try:
-        hud_send({"type": "error", "text": f"New mic '{missed}' — restarting"})
+        hud_send({"type": "error", "text": _hud_text})
     except Exception:
         pass
     _write_hotplug_marker(missed)
-    if allow_bluetooth:
+    if allow_bluetooth or reason == "stale-pin":
         # DEF-256: the new process starts on mic_priority, which may not list
         # this device; re-issue the user's pin through the menu request file.
         try:
@@ -1171,6 +1191,7 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
     # loop if a device stays invisible even after restarting.
     _HOTPLUG_CHECK_INTERVAL = 15.0
     _HOTPLUG_RESTART_COOLDOWN = 300.0
+    _STALE_RESTART_COOLDOWN = 1800.0  # DEF-282 automatic stale-probe restart
     _HOTPLUG_MIN_AGE = 90.0
     _last_hotplug_check = time.time()
     _hotplug_start_time = time.time()
@@ -1746,11 +1767,20 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
             # the BT HFP probe) is fulfilled here via the guarded restart.
             _manual_hotplug_missed = devices.pop_hotplug_restart_request()
             if _manual_hotplug_missed:
+                # DEF-282: an automatic stale-probe restart gets a long cooldown
+                # — a hardware-muted USB headset also probes as zeros, and one
+                # restart per half hour bounds that cost. A menu pick keeps the
+                # normal one (explicit user intent).
+                _reason = devices.hotplug_restart_reason
                 _restart_for_hotplug_candidate(
                     _manual_hotplug_missed, log, hud_send, ctx,
-                    cooldown=_HOTPLUG_RESTART_COOLDOWN,
+                    cooldown=(
+                        _STALE_RESTART_COOLDOWN if _reason == "stale"
+                        else _HOTPLUG_RESTART_COOLDOWN
+                    ),
                     excluded_devices=config.excluded_devices,
                     allow_bluetooth=devices.hotplug_restart_allow_bt,
+                    reason=_reason,
                 )
 
             # After scan, update silence_threshold if device changed.
