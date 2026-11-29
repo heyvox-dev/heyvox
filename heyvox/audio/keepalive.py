@@ -70,6 +70,9 @@ _USB = _fourcc("usb ")                 # kAudioDeviceTransportTypeUSB
 _OUTPUT_DOWN_WARN_THRESHOLD = 3
 _OUTPUT_DOWN_BANNER_TTL = 150.0
 
+# DEF-281: cap on consecutive drift-triggered reopens before the check backs off.
+_DRIFT_MAX_RECYCLES = 3
+
 
 def default_output_transport() -> int:
     """Return the transport four-char-code (int) of the current default OUTPUT
@@ -147,6 +150,7 @@ class OutputKeepAlive:
         self._chunk = chunk
         self._stream = None
         self._bound_index: int | None = None  # PyAudio output_device_index the open stream is bound to
+        self._drift_recycles = 0  # DEF-281: consecutive drift-triggered reopens
         self._stop = threading.Event()
         self.stale = threading.Event()   # set after 24 consecutive open failures
         self._thread: threading.Thread | None = None
@@ -275,10 +279,21 @@ class OutputKeepAlive:
 
             if self._stream is not None:
                 if target_index == self._bound_index:
-                    return  # still bound to the current default — nothing to do
-                self._log(f"[keepalive] default output device changed under us "
-                          f"(index {self._bound_index} -> {target_index}) — recycling stream")
-                self._close_stream(reason=None)  # recycle log line above already explains it
+                    if not self._stream_drifted():
+                        return  # still bound to the current default — nothing to do
+                    # DEF-281: same name/index, but coreaudiod has the IO on a
+                    # different physical device. The PA context's device IDs
+                    # predate the reconnect, so reopening on it would land on
+                    # the same wrong device: drop it and resolve fresh.
+                    self._close_stream(reason=None)
+                    self._drop_pa()
+                    self._pa = pyaudio.PyAudio()
+                    target_index = self._resolve_output_index()
+                else:
+                    self._drift_recycles = 0  # new binding: DEF-281 check starts over
+                    self._log(f"[keepalive] default output device changed under us "
+                              f"(index {self._bound_index} -> {target_index}) — recycling stream")
+                    self._close_stream(reason=None)  # recycle log line above already explains it
 
             self._stream = self._pa.open(
                 format=pyaudio.paInt16, channels=1, rate=self._rate,
@@ -320,6 +335,45 @@ class OutputKeepAlive:
                     "error", "Audio output down 2+ min — restarting automatically"
                 )
 
+    def _actual_output_device_ids(self) -> list[int] | None:
+        """Output devices coreaudiod has THIS process's IO on (None = unknown)."""
+        from heyvox.audio.output import get_process_output_device_ids
+        return get_process_output_device_ids(os.getpid())
+
+    def _stream_drifted(self) -> bool:
+        """DEF-281: True when the open stream's IO runs on a device other than
+        the current default output, although name/index still match.
+
+        Seen 2026-11-29: a USB hub reset dropped the G435 dongle for <1 s;
+        coreaudiod moved the open stream to the built-in speakers, the
+        dongle came back under the same name and PyAudio index, and every
+        cue played from the internal speaker until a manual restart. The
+        name/index check (DEF-172) cannot see this; coreaudiod's process
+        object can. Unknown (API missing, nothing reported) never counts as
+        drift. After _DRIFT_MAX_RECYCLES reopens in a row without a clean tick
+        the check pauses until the binding changes (new index, or the stream
+        is released), so a misreading API cannot cause a reopen loop.
+        """
+        if self._drift_recycles >= _DRIFT_MAX_RECYCLES:
+            return False
+        try:
+            from heyvox.audio.output import get_default_output_id
+            actual = self._actual_output_device_ids()
+            default_id = get_default_output_id()
+        except Exception:
+            return False
+        if not actual or default_id is None or default_id in actual:
+            self._drift_recycles = 0
+            return False
+        self._drift_recycles += 1
+        self._log(f"[keepalive] stream IO on device {actual} but default output is "
+                  f"{default_id} (same index {self._bound_index}) — reopening on a "
+                  f"fresh PA context (DEF-281, recycle {self._drift_recycles})")
+        if self._drift_recycles == _DRIFT_MAX_RECYCLES:
+            self._log("[keepalive] drift persists after reopen — pausing the "
+                      "DEF-281 check until the binding changes")
+        return True
+
     def _surface_output_down(self, level: str, text: str) -> None:
         """HUD banner for a real (multi-attempt) output stall — DEF-214.
 
@@ -348,6 +402,8 @@ class OutputKeepAlive:
             _ACTIVE = None
         s, self._stream = self._stream, None
         self._bound_index = None
+        if reason is not None:  # real release (not a recycle): DEF-281 check starts over
+            self._drift_recycles = 0
         if s is None:
             return
         try:

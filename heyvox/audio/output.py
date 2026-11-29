@@ -244,6 +244,52 @@ def get_default_output_id() -> int | None:
     return device_id.value
 
 
+_kAudioHardwarePropertyProcessObjectList = _fourcc("prs#")
+_kAudioProcessPropertyPID = _fourcc("ppid")
+_kAudioProcessPropertyDevices = _fourcc("pdv#")
+
+
+def _u32_list(data: bytes | None) -> list[int]:
+    if not data:
+        return []
+    return [
+        int.from_bytes(data[i * 4:(i + 1) * 4], byteorder="little")
+        for i in range(len(data) // 4)
+    ]
+
+
+def get_process_output_device_ids(pid: int) -> list[int] | None:
+    """CoreAudio device IDs the given process is currently doing OUTPUT IO on.
+
+    Uses CoreAudio's process objects (macOS 14+): this is what coreaudiod
+    itself has the process's IO bound to, independent of what PortAudio or
+    the app believe they opened. Returns None when the API is unavailable
+    or the process has no process object (no audio client), and [] when it
+    has one but no output device. Callers must treat None as "unknown".
+    """
+    if not _load_frameworks():
+        return None
+    try:
+        procs = _u32_list(_get_property_data(
+            _kAudioObjectSystemObject, _kAudioHardwarePropertyProcessObjectList,
+            _kAudioObjectPropertyScopeGlobal,
+        ))
+        for obj in procs:
+            pid_data = _get_property_data(
+                obj, _kAudioProcessPropertyPID, _kAudioObjectPropertyScopeGlobal,
+            )
+            if not pid_data or len(pid_data) < 4:
+                continue
+            if int.from_bytes(pid_data[:4], byteorder="little", signed=True) != pid:
+                continue
+            return _u32_list(_get_property_data(
+                obj, _kAudioProcessPropertyDevices, _kAudioObjectPropertyScopeOutput,
+            ))
+    except Exception:
+        return None
+    return None
+
+
 def set_default_output_device(device_id: int) -> bool:
     """Set the system default output device. Returns True on success."""
     if not _load_frameworks():
