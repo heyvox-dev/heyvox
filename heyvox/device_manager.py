@@ -112,6 +112,14 @@ class DeviceManager(BtHfpMixin):
         # hotplug self-restart (only a process restart refreshes the cache).
         self._hotplug_restart_request: str | None = None
         self._hotplug_restart_allow_bt = False
+        # "hotplug" (DEF-104 cache miss), "stale" (DEF-282: a live USB mic
+        # keeps failing probes) or "stale-pin" (same, after a menu pick, so
+        # the restarted process re-pins it). main.py picks cooldown + repin.
+        self._hotplug_restart_reason = "hotplug"
+        # DEF-282: consecutive failed upgrade probes per device (lowercase).
+        self._probe_failures: dict[str, int] = {}
+        # Rate-limited logging of exceptions swallowed by scan().
+        self._last_scan_error: tuple[str, float] = ("", 0.0)
 
         # Health check state
         self._last_health_check: float = time.time()
@@ -245,15 +253,25 @@ class DeviceManager(BtHfpMixin):
     # Manual hotplug restart request (DEF-104)
     # -------------------------------------------------------------------------
 
-    def _request_hotplug_restart(self, device_name: str, allow_bluetooth: bool = False) -> None:
-        """Flag a manual mic pick as a DEF-104 cache miss for the main loop.
+    def _request_hotplug_restart(
+        self, device_name: str, allow_bluetooth: bool = False, reason: str = "hotplug",
+    ) -> None:
+        """Flag a device for the main loop's guarded self-restart.
 
         ``allow_bluetooth`` (DEF-256) lifts the DEF-147 Bluetooth exclusion for
         this one request: only set after an explicit user pin whose HFP wait
         already ran out while CoreAudio lists the device as a live input.
+        ``reason`` is "hotplug" (DEF-104 cache miss), "stale" or "stale-pin"
+        (DEF-282, see ``_stale_restart_eligible``).
         """
         self._hotplug_restart_request = device_name
         self._hotplug_restart_allow_bt = allow_bluetooth
+        self._hotplug_restart_reason = reason
+
+    @property
+    def hotplug_restart_reason(self) -> str:
+        """Why the request just popped was raised (see _request_hotplug_restart)."""
+        return self._hotplug_restart_reason
 
     @property
     def hotplug_restart_allow_bt(self) -> bool:
@@ -290,6 +308,64 @@ class DeviceManager(BtHfpMixin):
         except Exception as e:
             self._log(f"[DEF-104] cache-miss check failed (treating as no): {e}")
             return False
+
+    # -------------------------------------------------------------------------
+    # Stale PortAudio state for one live USB mic (DEF-282)
+    # -------------------------------------------------------------------------
+
+    # Consecutive failed upgrade probes before the guarded restart is asked
+    # for. Probes run about once a minute (USB cooldown cap 60 s), so 3 ≈ 3 min.
+    _STALE_PROBE_RESTART_AFTER = 3
+
+    def _stale_restart_eligible(self, name: str) -> bool:
+        """True when a failing mic is a live, non-Bluetooth USB input.
+
+        That combination is the DEF-282 state: CoreAudio (and System Settings)
+        deliver audio, while this process's PortAudio reads zeros or fails the
+        open with -9986 — even through a fresh PyAudio() — until the process
+        restarts. The DEF-209 storm detector misses it because it needs two
+        failing devices and the working built-in fallback clears its tally.
+        Bluetooth stays excluded (DEF-147: restarts tear the SCO link apart).
+        """
+        try:
+            if not name or not is_usb_transport(name):
+                return False
+            if name.lower() not in get_live_input_device_names():
+                return False
+            from heyvox.audio.bt import get_bluetooth_input_device_names
+            if any(name.lower() in n for n in get_bluetooth_input_device_names()):
+                return False
+            return True
+        except Exception as e:
+            self._log(f"[DEF-282] stale-restart check failed (treating as no): {e}")
+            return False
+
+    def _probe_failure_count(self, name: str) -> int:
+        """Consecutive failed probes recorded for ``name`` (substring match)."""
+        key = name.lower()
+        return max(
+            (n for k, n in self._probe_failures.items() if key in k or k in key),
+            default=0,
+        )
+
+    def _note_probe_failure(self, name: str) -> int:
+        """Count a failed upgrade probe; ask for a restart once it repeats."""
+        key = name.lower()
+        count = self._probe_failures.get(key, 0) + 1
+        self._probe_failures[key] = count
+        if count >= self._STALE_PROBE_RESTART_AFTER and self._stale_restart_eligible(name):
+            self._log(
+                f"[DEF-282] '{name}' failed {count} probes in a row while live in "
+                f"CoreAudio (USB) — PortAudio state likely stale, requesting "
+                f"guarded restart"
+            )
+            self._request_hotplug_restart(name, reason="stale")
+        return count
+
+    def _clear_probe_failures(self, name: str) -> None:
+        key = name.lower()
+        for k in [k for k in self._probe_failures if key in k or k in key]:
+            del self._probe_failures[k]
 
     # -------------------------------------------------------------------------
     # USB same-device retry (DEF-208)
@@ -840,8 +916,10 @@ class DeviceManager(BtHfpMixin):
             if target_name.lower() not in self.dev_name.lower():
                 add_device_cooldown(target_name)
                 self._log(
-                    f"Probe: '{target_name}' silent — cooldown registered, skipping upgrade"
+                    f"Probe: '{target_name}' silent or failed to open — cooldown "
+                    f"registered, skipping upgrade"
                 )
+                self._note_probe_failure(target_name)
             # No actual change — don't close/reopen/cue, stay on current stream
             return False
 
@@ -864,6 +942,7 @@ class DeviceManager(BtHfpMixin):
             self.dev_index = dev_index
             self.dev_name = self.pa.get_device_info_by_index(dev_index)['name']
             self._log(f"Switched to: [{dev_index}] {self.dev_name}")
+            self._clear_probe_failures(self.dev_name)
             with _mute_during_bt_switch(self.dev_name):
                 self.stream = open_mic_stream(
                     self.pa, dev_index,
@@ -892,6 +971,32 @@ class DeviceManager(BtHfpMixin):
         except Exception as e:
             self._log(f"Failed to reopen current mic: {e}")
         return False
+
+    def _manual_pin_or_restart(
+        self, requested_name: str, sample_rate: int, chunk_size: int,
+    ) -> None:
+        """Menu pick of a device PortAudio enumerates (DEF-282 aware).
+
+        If this process's probes of the device already failed and it is a live
+        USB input, a pin would only reopen the same stale state, so ask for the
+        guarded restart instead; the new process re-pins it. A pin that raises
+        is logged (it used to vanish in scan()'s blanket except) and gets the
+        same restart when eligible.
+        """
+        if (self._probe_failure_count(requested_name) > 0
+                and self._stale_restart_eligible(requested_name)):
+            self._log(
+                f"[DEF-282] '{requested_name}' failed its last probes in this "
+                f"process — requesting guarded restart instead of a pin"
+            )
+            self._request_hotplug_restart(requested_name, reason="stale-pin")
+            return
+        try:
+            self._do_manual_pin(requested_name, sample_rate, chunk_size)
+        except Exception as e:
+            self._log(f"Manual pin of '{requested_name}' failed: {type(e).__name__}: {e}")
+            if self._stale_restart_eligible(requested_name):
+                self._request_hotplug_restart(requested_name, reason="stale-pin")
 
     def _do_manual_pin(
         self, requested_name: str, sample_rate: int, chunk_size: int,
@@ -934,6 +1039,7 @@ class DeviceManager(BtHfpMixin):
         self.dev_index = target_index
         self.dev_name = self.pa.get_device_info_by_index(target_index)['name']
         self._log(f"Switched to: [{target_index}] {self.dev_name} (pinned)")
+        self._clear_probe_failures(self.dev_name)
         with _mute_during_bt_switch(self.dev_name):
             self.stream = open_mic_stream(
                 self.pa, target_index,
@@ -1064,7 +1170,7 @@ class DeviceManager(BtHfpMixin):
                         for n in current_names
                     )
                     if has_input:
-                        self._do_manual_pin(requested_name, sample_rate, chunk_size)
+                        self._manual_pin_or_restart(requested_name, sample_rate, chunk_size)
                     elif self._is_coreaudio_live_portaudio_miss(
                         requested_name, current_names
                     ):
@@ -1143,8 +1249,15 @@ class DeviceManager(BtHfpMixin):
             except Exception:
                 pass
 
-        except Exception:
-            pass  # Don't crash the main loop on scan errors
+        except Exception as e:
+            # Don't crash the main loop on scan errors — but say so (DEF-282:
+            # a menu pick vanished here without any trace). Same message at
+            # most once a minute; scan() runs every 3 s.
+            msg = f"{type(e).__name__}: {e}"
+            last_msg, last_ts = self._last_scan_error
+            if msg != last_msg or time.time() - last_ts > 60:
+                self._log(f"[scan] error (scan skipped this round): {msg}")
+                self._last_scan_error = (msg, time.time())
 
     # -------------------------------------------------------------------------
     # Cleanup
