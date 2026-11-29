@@ -1890,6 +1890,92 @@ def test_def214_output_down_banner_fires_after_threshold_and_clears_on_recovery(
     assert "output-down" in cleared, "DEF-214: banner must clear on recovery"
 
 
+# ---------------------------------------------------------------------------
+# DEF-281: a USB hub reset dropped the G435 dongle for <1 s; coreaudiod moved
+# the open keep-alive stream to the built-in speakers and left it there. The
+# dongle came back under the same name and PyAudio index, so the DEF-172
+# name/index check saw nothing and every cue played from the internal speaker
+# until a manual restart. The keep-alive must compare against the device
+# coreaudiod actually has its IO on, and reopen on a fresh PA context.
+# ---------------------------------------------------------------------------
+
+def _def281_fakes(monkeypatch, actual):
+    pytest.importorskip("pyaudio")
+    import pyaudio
+    from heyvox.audio import output as out_mod
+    from heyvox.audio.keepalive import OutputKeepAlive
+
+    created, opens = [], []
+
+    class FakeStream:
+        def start_stream(self):
+            pass
+
+        def stop_stream(self):
+            pass
+
+        def close(self):
+            pass
+
+    class FakePA:
+        def __init__(self):
+            self.terminated = False
+            created.append(self)
+
+        def get_device_count(self):
+            return 1
+
+        def get_device_info_by_index(self, i):
+            return {"name": "G435", "maxOutputChannels": 2}
+
+        def open(self, **kw):
+            opens.append(kw["output_device_index"])
+            return FakeStream()
+
+        def terminate(self):
+            self.terminated = True
+
+    monkeypatch.setattr(pyaudio, "PyAudio", FakePA)
+    monkeypatch.setattr(out_mod, "get_default_output_name", lambda: "G435")
+    monkeypatch.setattr(out_mod, "get_default_output_id", lambda: 138)
+    ka = OutputKeepAlive(lambda m: None)
+    monkeypatch.setattr(ka, "_actual_output_device_ids", lambda: actual["ids"])
+    return ka, created, opens
+
+
+def test_def281_keepalive_reopens_when_io_drifted_to_other_device(monkeypatch):
+    actual = {"ids": [138]}
+    ka, created, opens = _def281_fakes(monkeypatch, actual)
+    ka._open_stream()
+    ka._open_stream()  # IO on the default device → no reopen
+    assert len(opens) == 1
+
+    actual["ids"] = [91]  # coreaudiod moved the IO to the built-in speakers
+    ka._open_stream()
+    assert len(opens) == 2, "DEF-281: drifted stream must be reopened"
+    assert created[0].terminated, "DEF-281: reopen must use a fresh PA context"
+    assert len(created) == 2
+
+    actual["ids"] = None  # API unavailable → unknown is never drift
+    ka._open_stream()
+    assert len(opens) == 2
+    ka.stop()
+
+
+def test_def281_drift_check_backs_off_instead_of_looping(monkeypatch):
+    from heyvox.audio import keepalive as ka_mod
+    actual = {"ids": [91]}  # persistently "wrong" (e.g. API misreads)
+    ka, created, opens = _def281_fakes(monkeypatch, actual)
+    ka._open_stream()
+    for _ in range(10):
+        ka._open_stream()
+    assert len(opens) == 1 + ka_mod._DRIFT_MAX_RECYCLES, \
+        "DEF-281: persistent drift must not reopen on every tick"
+    ka._close_stream()  # real release → check re-arms
+    assert ka._drift_recycles == 0
+    ka.stop()
+
+
 def test_def214_stop_clears_lingering_banner(monkeypatch):
     pytest.importorskip("pyaudio")
     from heyvox.audio.keepalive import OutputKeepAlive
