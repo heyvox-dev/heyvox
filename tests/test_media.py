@@ -185,6 +185,7 @@ class TestScriptablePlayers:
         monkeypatch.setattr(media, "_no_media_cache_until", 0.0)
         monkeypatch.setattr(media, "_hush_command", lambda *a, **k: None)
         monkeypatch.setattr(media, "_is_media_playing_native", lambda: None)
+        monkeypatch.setattr(media, "_app_running", lambda b: True)
         return player
 
     @staticmethod
@@ -213,9 +214,37 @@ class TestScriptablePlayers:
         assert not os.path.exists(media._PAUSE_FLAG)
 
     def test_closed_player_is_not_launched(self, vlc, monkeypatch):
+        # No osascript at all for a closed player: compiling a `tell` block
+        # launches apps with old-style terminology (VLC 3), guard or not.
+        monkeypatch.setattr(media, "_app_running", lambda b: False)
         calls = self._osa(monkeypatch, "off")
         assert media.pause_media() is False
-        assert all("is running" in c for c in calls)
+        assert calls == []
+
+    def test_unknown_running_state_skips_probe(self, vlc, monkeypatch):
+        monkeypatch.setattr(media, "_app_running", lambda b: None)
+        calls = self._osa(monkeypatch, "true")
+        assert media.pause_media() is False
+        assert calls == []
+
+    def test_resume_skips_closed_player(self, vlc, monkeypatch):
+        monkeypatch.setattr(media, "_app_running", lambda b: False)
+        calls = self._osa(monkeypatch, "false")
+        assert media._resume_scriptable_player("org.videolan.vlc") is False
+        assert calls == []
+
+    @patch("heyvox.audio.media.subprocess.run")
+    def test_app_running_parses_lsappinfo(self, mock_run, vlc, monkeypatch):
+        monkeypatch.undo()  # real _app_running
+        mock_run.return_value = _Proc(stdout='ASN:0x0-0x1-"VLC":\n')
+        assert media._app_running("org.videolan.vlc") is True
+        assert mock_run.call_args[0][0] == ["/usr/bin/lsappinfo", "find", "bundleid=org.videolan.vlc"]
+        mock_run.return_value = _Proc(stdout="\n")
+        assert media._app_running("org.videolan.vlc") is False
+        mock_run.return_value = _Proc(returncode=1)
+        assert media._app_running("org.videolan.vlc") is None
+        mock_run.side_effect = FileNotFoundError
+        assert media._app_running("org.videolan.vlc") is None
 
     def test_probe_script_checks_running_before_telling_app(self, vlc, monkeypatch):
         calls = self._osa(monkeypatch, "off")

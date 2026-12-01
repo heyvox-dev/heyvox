@@ -252,13 +252,45 @@ def _log_player_problem(player, msg: str) -> None:
         _log(f"players: {player.name}: {msg}")
 
 
+_LSAPPINFO = "/usr/bin/lsappinfo"
+
+
+def _app_running(bundle_id: str) -> bool | None:
+    """Whether an app with ``bundle_id`` runs, asked via ``lsappinfo`` (~8 ms).
+
+    Checked in Python *before* any osascript: AppleScript compiles the whole
+    script first, and for apps with old-style Cocoa terminology
+    (``.scriptSuite``/``.scriptTerminology``, e.g. VLC 3) compiling a
+    ``tell application`` block launches the app to read its terms, so the
+    ``is running`` guard inside the script comes too late.
+    None = lsappinfo unavailable/failed.
+    """
+    try:
+        r = subprocess.run(
+            [_LSAPPINFO, "find", f"bundleid={bundle_id}"],
+            capture_output=True, text=True, timeout=_OSA_TIMEOUT,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return bool(r.stdout.strip())
+
+
 def _player_state(player) -> bool | None:
     """True = playing, False = running but not playing, None = not running/unknown.
 
-    ``application id ... is running`` never launches the app, so a closed
-    player costs one cheap probe and is never started by us.
+    A closed player is never started by us: ``_app_running`` rules it out
+    without AppleScript (see there why the in-script ``is running`` check is
+    not enough); unknown running state also skips the probe.
     """
     b = player.bundle_id
+    running = _app_running(b)
+    if running is None:
+        _log_player_problem(player, "lsappinfo unavailable, probe skipped")
+        return None
+    if not running:
+        return None
     script = (
         f'if application id "{b}" is running then\n'
         f'tell application id "{b}" to return ({player.is_playing}) as text\n'
