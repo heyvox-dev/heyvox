@@ -1168,6 +1168,18 @@
 - **Found by**: user report; diagnosed from `/tmp/heyvox.log` + `.log.1` (probe lines, find_best_mic per-device results).
 - **Would have caught earlier**: T-003 (2026-09-19) already recorded the same signature three times (G435 probe "silent" + keep-alive -9986, healed only by a restart), but only for the output side. The probe log line said "silent" for an open that failed with -9986, which hid the PortAudio error class from anyone reading only the device-manager lines. Recovery logic needs a per-device escalation path, not only a multi-device storm rule, and an error must not be logged as a silence.
 
+## DEF-283 — Change of the app reported for Secure Input went unnoticed, log and banner kept naming the previous one (FIXED 2026-12-02)
+
+- **Date**: 2026-12-01
+- **Category**: error-handling
+- **Severity**: S3 (diagnostic only; Escape stays blocked by macOS either way)
+- **Symptom**: Franz: Escape blocked again. Log: `SECURE_INPUT on, held by Google Chrome` at 14:41:57 CET, nothing after it. The listener restart at 15:48:59 logged `held by loginwindow (pid 444)`; the Mac had slept 14:55–15:35 in between.
+- **Root cause**: the tap watchdog compared only the on/off state. The reported app changed from Chrome to loginwindow without an observed off (no off edge in the log), so neither log nor banner was updated. When exactly it changed is not known. An app that could not be named at the on edge also stayed "unknown" for the whole episode.
+- **Fix**: `ptt.SecureInputMonitor` (extracted from the watchdog loop so it can be tested) looks the reported app up again every 5 s while Secure Input is on, logs `SECURE_INPUT still on, now reported for … (before: …)` and refreshes the banner. A failed lookup keeps the last known name. Log wording changed from `held by` to `reported for`, see next line. Tests in `tests/test_def277_escape_tts.py`.
+- **Finding while testing (affects DEF-277/278)**: `kCGSSessionSecureInputPID` names the app that was frontmost when Secure Input was enabled, not the enabling process. Measured 2026-12-02: a launchd job calling `EnableSecureEventInput` was reported as the frontmost app in every on-edge observed (Chrome AskAcross, Chrome Quartz), the value did not follow later focus changes; a shell child was reported as Orca. Tested only with processes without a UI. So `held by Chrome` / `held by loginwindow` in older entries does not prove the holder; the real holder of those episodes is unknown.
+- **Found by**: Franz's report; log grep plus manual ioreg showing a different holder than the last log line.
+- **Would have caught earlier**: the DEF-277 logging lived inside a nested thread function and had no test for its state transitions; a list of transitions (off→on, on→off, holder A→B, unknown→named) would have shown the missing two.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
