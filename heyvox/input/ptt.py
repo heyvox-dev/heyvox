@@ -58,11 +58,14 @@ def secure_input_enabled() -> bool:
 
 
 def secure_input_owner() -> str | None:
-    """Return "<process name> (pid N)" of the Secure Input holder, or None.
+    """Return "<process name> (pid N)" macOS reports for Secure Input, or None.
 
-    Reads kCGSSessionSecureInputPID from the IORegistry. Takes a few hundred
-    ms, so only call it off the event-tap thread (the watchdog does, and
-    only on a state change).
+    Reads kCGSSessionSecureInputPID from the IORegistry. This is the app that
+    was in front when Secure Input was enabled, NOT necessarily the process
+    that enabled it: a launchd job holding it was reported as whichever app
+    was frontmost (measured 2026-12-02, DEF-283). Spawns ioreg and
+    ps (~30 ms), so only call it off the event-tap thread (SecureInputMonitor does,
+    on the watchdog thread).
     """
     import re
     import subprocess
@@ -84,6 +87,63 @@ def secure_input_owner() -> str | None:
     except Exception:
         name = "?"
     return f"{name or '?'} (pid {pid})"
+
+
+class SecureInputMonitor:
+    """Reports Secure Input on/off edges and changes of the reported app (DEF-277, DEF-283).
+
+    ``check()`` is called once per second from the tap watchdog thread. While
+    Secure Input stays on, the reported app is looked up again every
+    ``OWNER_RECHECK_SECS``: it can change (e.g. Chrome to loginwindow over a
+    sleep/wake) without an observed off in between.
+    """
+
+    OWNER_RECHECK_SECS = 5.0  # the lookup spawns ioreg + ps, ~30 ms
+
+    def __init__(self, log_fn, on_change=None):
+        self._log = log_fn
+        self._on_change = on_change
+        self._on = False
+        self._owner: str | None = None
+        self._next_owner_check = 0.0
+
+    def check(self) -> None:
+        try:
+            on = secure_input_enabled()
+            if on and not self._on:
+                self._on = True
+                self._owner = secure_input_owner()
+                self._next_owner_check = time.monotonic() + self.OWNER_RECHECK_SECS
+                self._log(
+                    f"SECURE_INPUT on, reported for {self._owner or 'unknown'} (app in "
+                    f"front when it started, not always the holder): macOS hides "
+                    f"key presses from HeyVox, Escape cannot stop TTS until it ends "
+                    f"(fn/PTT unaffected)"
+                )
+                self._notify(True)
+            elif not on and self._on:
+                self._on = False
+                self._owner = None
+                self._log("SECURE_INPUT off: Escape reaches HeyVox again")
+                self._notify(False)
+            elif on and time.monotonic() >= self._next_owner_check:
+                self._next_owner_check = time.monotonic() + self.OWNER_RECHECK_SECS
+                owner = secure_input_owner()
+                # None = lookup failed or released mid-check; keep the last name.
+                if owner and owner != self._owner:
+                    previous, self._owner = self._owner, owner
+                    self._log(
+                        f"SECURE_INPUT still on, now reported for {owner} "
+                        f"(before: {previous or 'unknown'})"
+                    )
+                    self._notify(True)
+        except Exception as e:
+            self._log(f"SECURE_INPUT check failed: {e}")
+
+    def _notify(self, enabled: bool) -> None:
+        if self._on_change:
+            self._on_change(enabled, self._owner)
+
 
 # Device-dependent modifier bits (NX_DEVICE*KEYMASK in IOLLEvent.h). Unlike the
 # generic masks above, each one names exactly one physical key, so a left-side
@@ -711,29 +771,10 @@ def start_ptt_listener(
         _consecutive_reenable = 0
         _last_heartbeat = time.time()
         _silence_warned = False
-        _secure_prev = False
+        secure_monitor = SecureInputMonitor(_log, callbacks.get("on_secure_input"))
         while True:
             time.sleep(1.0)
-            # DEF-277: Secure Input blinds this tap to key-downs (Escape)
-            # while fn still works — log every on/off edge with the holder.
-            try:
-                secure_now = secure_input_enabled()
-                if secure_now != _secure_prev:
-                    _secure_prev = secure_now
-                    owner = secure_input_owner() if secure_now else None
-                    if secure_now:
-                        _log(
-                            f"SECURE_INPUT on, held by {owner or 'unknown'}: macOS hides "
-                            f"key presses from HeyVox, Escape cannot stop TTS until it ends "
-                            f"(fn/PTT unaffected)"
-                        )
-                    else:
-                        _log("SECURE_INPUT off: Escape reaches HeyVox again")
-                    on_secure = callbacks.get("on_secure_input")
-                    if on_secure:
-                        on_secure(secure_now, owner)
-            except Exception as e:
-                _log(f"SECURE_INPUT check failed: {e}")
+            secure_monitor.check()
             try:
                 if not Quartz.CGEventTapIsEnabled(tap):
                     _consecutive_reenable += 1

@@ -242,3 +242,82 @@ def test_launchd_path_includes_sbin():
     import inspect
     from heyvox.setup import launchd
     assert ":/usr/sbin:/sbin" in inspect.getsource(launchd.write_plist)
+
+
+# ---------------------------------------------------------------------------
+# SecureInputMonitor: on/off edges and holder changes (DEF-283)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def monitor(monkeypatch):
+    import heyvox.input.ptt as ptt
+    state = {"on": False, "owner": None, "now": 0.0, "lookups": 0}
+    logs, events = [], []
+
+    def owner():
+        state["lookups"] += 1
+        return state["owner"]
+
+    monkeypatch.setattr(ptt, "secure_input_enabled", lambda: state["on"])
+    monkeypatch.setattr(ptt, "secure_input_owner", owner)
+    monkeypatch.setattr(ptt.time, "monotonic", lambda: state["now"])
+    mon = ptt.SecureInputMonitor(logs.append, lambda on, who: events.append((on, who)))
+
+    def tick(secs=1.0):
+        state["now"] += secs
+        mon.check()
+
+    return state, tick, logs, events
+
+
+def test_holder_change_without_off_edge_is_logged_and_updates_banner(monitor):
+    """2026-12-01: Chrome -> loginwindow over a sleep, never off in between."""
+    state, tick, logs, events = monitor
+    state.update(on=True, owner="Google Chrome (pid 28257)")
+    tick()
+    state["owner"] = "loginwindow (pid 444)"
+    tick(5.0)
+    assert events == [(True, "Google Chrome (pid 28257)"), (True, "loginwindow (pid 444)")]
+    assert logs[-1] == (
+        "SECURE_INPUT still on, now reported for loginwindow (pid 444) "
+        "(before: Google Chrome (pid 28257))"
+    )
+    state["on"] = False
+    tick()
+    assert events[-1] == (False, None)
+
+
+def test_unchanged_holder_is_reported_once(monitor):
+    state, tick, logs, events = monitor
+    state.update(on=True, owner="Orca (pid 1)")
+    for _ in range(20):
+        tick()
+    assert len(logs) == 1 and len(events) == 1
+    assert state["lookups"] <= 5  # rechecked every 5 s, not every tick
+
+
+def test_failed_lookup_keeps_known_holder(monitor):
+    state, tick, logs, events = monitor
+    state.update(on=True, owner="Orca (pid 1)")
+    tick()
+    state["owner"] = None
+    tick(5.0)
+    state["owner"] = "Orca (pid 1)"
+    tick(5.0)
+    assert len(logs) == 1 and len(events) == 1
+
+
+def test_unknown_holder_is_named_once_lookup_succeeds(monitor):
+    state, tick, logs, events = monitor
+    state["on"] = True
+    tick()
+    state["owner"] = "Mail (pid 2)"
+    tick(5.0)
+    assert events == [(True, None), (True, "Mail (pid 2)")]
+
+
+def test_no_holder_lookup_while_off(monitor):
+    state, tick, logs, events = monitor
+    for _ in range(10):
+        tick()
+    assert state["lookups"] == 0 and not logs and not events
