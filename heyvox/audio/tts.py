@@ -146,7 +146,8 @@ def start_worker(config=None, seed_only: bool = False) -> None:
         # Use set_verbosity to persist to file — ensures Herald's bash scripts
         # see the same value (otherwise Herald defaults to "full")
         if not (seed_only and _has_runtime_verbosity()):
-            set_verbosity(config.tts.verbosity)
+            # DEF-285: a restart (also an automatic one) keeps the user's mute.
+            set_verbosity(config.tts.verbosity, keep_mute=True)
         if not (seed_only and _has_runtime_style()):
             set_tts_style(config.tts.style)
 
@@ -334,12 +335,13 @@ def is_muted(*, check_system: bool = True) -> bool:
     return check_system and _is_system_muted()
 
 
-def set_verbosity(level: str) -> None:
+def set_verbosity(level: str, *, keep_mute: bool = False) -> None:
     """Set verbosity mode (persisted to file for cross-process access).
 
     Also syncs the legacy file-flag mute mechanism: "skip" creates mute
     flags, anything else removes them. This keeps Herald's bash scripts
-    and the Python is_muted() check consistent.
+    and the Python is_muted() check consistent. keep_mute leaves an existing
+    mute flag in place (service start).
     """
     global _verbosity, _muted
     with _tts_lock:
@@ -367,7 +369,7 @@ def set_verbosity(level: str) -> None:
                     open(flag, "w").close()
                 except OSError:
                     pass
-        else:
+        elif not keep_mute:
             _muted = False
             for flag in _MUTE_FLAGS:
                 try:

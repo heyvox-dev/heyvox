@@ -42,7 +42,6 @@ from heyvox.constants import (
     HEYVOX_MEDIA_PAUSED_PREFIX,
     HERALD_MEDIA_PAUSED_PREFIX,
     HERALD_PAUSE_FLAG,
-    HERALD_MUTE_FLAG,
     MIC_MUTE_FLAG,
     HERALD_AMBIENT_FLAG,
     HERALD_MODE_FILE,
@@ -205,7 +204,9 @@ def _acquire_singleton():
     for pattern in (RECORDING_FLAG, HEYVOX_MEDIA_PAUSED_PREFIX + "*",
                      HERALD_MEDIA_PAUSED_PREFIX + "*", HERALD_PAUSE_FLAG,
                      HUD_SOCKET_PATH,
-                     HERALD_MUTE_FLAG, VERBOSITY_FILE,
+                     # DEF-285: HERALD_MUTE_FLAG is the user's choice, not stale
+                     # state; watchdog restarts must not unmute.
+                     VERBOSITY_FILE,
                      # Herald state files that can go stale after crash
                      HERALD_AMBIENT_FLAG, HERALD_MODE_FILE,
                      HERALD_LAST_PLAY, HERALD_WORKSPACE_FILE,

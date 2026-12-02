@@ -620,7 +620,8 @@ def _apply_state(
             _spk_muted = False
             try:
                 from heyvox.audio.tts import get_verbosity
-                _spk_muted = get_verbosity() == "skip"
+                from heyvox.constants import HERALD_MUTE_FLAG as _TTS_MUTE
+                _spk_muted = get_verbosity() == "skip" or os.path.exists(_TTS_MUTE)
             except Exception:
                 pass
             from AppKit import NSImage, NSImageSymbolConfiguration, NSVariableStatusItemLength as _NSVarLen
@@ -969,7 +970,9 @@ def _make_menu_action_class():
                 spk_muted = False
                 try:
                     from heyvox.audio.tts import get_verbosity
-                    spk_muted = get_verbosity() == "skip"
+                    spk_muted = (
+                        get_verbosity() == "skip" or os.path.exists(HERALD_MUTE_FLAG)
+                    )
                 except Exception:
                     pass
                 mic_symbol = "mic.slash" if mic_muted else "mic"
@@ -1006,8 +1009,13 @@ def _make_menu_action_class():
             try:
                 from heyvox.audio.tts import get_verbosity, set_verbosity
                 from heyvox.config import update_config
-                currently_muted = get_verbosity() == "skip"
-                new_level = "full" if currently_muted else "skip"
+                level = get_verbosity()
+                if level == "skip":
+                    new_level = "full"
+                elif os.path.exists(HERALD_MUTE_FLAG):
+                    new_level = level  # flag-only mute: set_verbosity clears it
+                else:
+                    new_level = "skip"
                 set_verbosity(new_level)
                 update_config(**{"tts.verbosity": new_level})
             except Exception:
@@ -1528,7 +1536,9 @@ def _build_transcript_menu(handler):
         _active_output = next((d for d in _output_devices if d.is_default), None)
         _output_short = friendly_output_name(_active_output.name) if _active_output else "System Default"
 
-        _is_verbosity_muted_for_label = current_verbosity == "skip"
+        _is_verbosity_muted_for_label = (
+            current_verbosity == "skip" or os.path.exists(HERALD_MUTE_FLAG)
+        )
         _output_label = "\U0001f507 Output: Muted" if _is_verbosity_muted_for_label else f"\U0001f508 Output: {_output_short}"
         output_parent = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             _output_label, None, "",
@@ -1550,7 +1560,7 @@ def _build_transcript_menu(handler):
             output_sub.addItem_(_out_item)
 
         # Speaker mute toggle at bottom of output submenu
-        _is_verbosity_muted = current_verbosity == "skip"
+        _is_verbosity_muted = _is_verbosity_muted_for_label
         output_sub.addItem_(NSMenuItem.separatorItem())
         _spk_mute_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "Mute Speaker", "toggleMuteVerbosity:", "",
