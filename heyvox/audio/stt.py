@@ -316,17 +316,41 @@ def preload_model() -> None:
     transcribe_audio() actually runs) — evicting a model that's warm
     and in active use, forcing an un-hidden cold reload right after the
     user stops talking.
+
+    DEF-284: must not block. A load or unload in another thread holds
+    _mlx_lock for its whole duration (11 s cold), and the caller is
+    RecordingStateMachine.start() on the PTT event-tap thread.
     """
-    global _mlx_last_use
     if _engine == "parakeet":
         return  # loaded at init; MLX is only the lazy fallback
+    if _mlx_lock.acquire(blocking=False):
+        try:
+            if _refresh_idle_timer():
+                return
+        finally:
+            _mlx_lock.release()
+        target = _load_mlx_model
+    else:
+        target = _preload_when_lock_free
+    threading.Thread(target=target, daemon=True).start()
+
+
+def _refresh_idle_timer() -> bool:
+    """Restart the idle-unload countdown if the model is loaded. Must hold _mlx_lock."""
+    global _mlx_last_use
+    if not _mlx_loaded.is_set():
+        return False
+    _mlx_last_use = time.time()
+    _schedule_unload()
+    return True
+
+
+def _preload_when_lock_free() -> None:
+    """preload_model() for a busy _mlx_lock: wait for it, then refresh or load."""
     with _mlx_lock:
-        if _mlx_loaded.is_set():
-            _mlx_last_use = time.time()
-            _schedule_unload()
+        if _refresh_idle_timer():
             return
-    t = threading.Thread(target=_load_mlx_model, daemon=True)
-    t.start()
+    _load_mlx_model()
 
 
 # DEF-152: the glossary initial_prompt collapses prompt-fragile Whisper decoders —

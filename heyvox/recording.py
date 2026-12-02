@@ -433,7 +433,21 @@ class RecordingStateMachine:
                 )
             self.ctx.cancel_transcription.clear()
 
-        # === Instant feedback FIRST — before any blocking work ===
+        # DEF-284: hold TTS before anything that can block. The flag used to be
+        # written last; a dictation that began during the 11 s model load had no
+        # flag for all of that time and Herald spoke into it.
+        try:
+            with open(RECORDING_FLAG, "w"):
+                pass
+        except Exception:
+            pass
+        try:
+            from heyvox.ipc import update_state
+            update_state({"recording": True})
+        except Exception:
+            pass
+
+        # === Instant feedback — before any blocking work ===
         from heyvox.audio.cues import audio_cue, get_cues_dir
         cues_dir = get_cues_dir(self.config.cues_dir)
         # [WW_LATENCY] consume t1/detect_ms set by _run_loop just before this call.
@@ -452,14 +466,6 @@ class RecordingStateMachine:
         self._hud_send({"type": "state", "state": "listening"})
         self._log("Recording started. Waiting for stop wake word.")
 
-        # Preload STT model in background while user speaks — hides the
-        # model load latency (varies by model, see MLX log lines) behind
-        # recording time. If already loaded, DEF-164: also refreshes the
-        # idle-unload timer so a stale countdown can't evict it mid-recording.
-        if self.config.stt.backend == "local":
-            from heyvox.audio.stt import preload_model
-            preload_model()
-
         # Signal Herald to pause TTS during recording (TTS-03, DECP-04)
         # Herald stops current playback and holds new items until resume.
         try:
@@ -467,6 +473,14 @@ class RecordingStateMachine:
             _tts_set_rec(True)
         except ImportError:
             pass
+
+        # Preload STT model in background while user speaks — hides the
+        # model load latency (varies by model, see MLX log lines) behind
+        # recording time. If already loaded, DEF-164: also refreshes the
+        # idle-unload timer so a stale countdown can't evict it mid-recording.
+        if self.config.stt.backend == "local":
+            from heyvox.audio.stt import preload_model
+            preload_model()
 
         # Capture target lock in background thread — AX tree walk can take
         # 5-10s for Conductor workspace detection, and we must not block
@@ -507,17 +521,6 @@ class RecordingStateMachine:
                 self._log(f"WARNING: media pause failed: {e}")
         threading.Thread(target=_bg_pause, daemon=True, name="vox-media-pause").start()
 
-        # Write recording flag for cross-process coordination
-        try:
-            with open(RECORDING_FLAG, "w"):
-                pass
-        except Exception:
-            pass
-        try:
-            from heyvox.ipc import update_state
-            update_state({"recording": True})
-        except Exception:
-            pass
         try:
             print(
                 f"[recording] Started, target="

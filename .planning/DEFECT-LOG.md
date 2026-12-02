@@ -1180,6 +1180,29 @@
 - **Found by**: Franz's report; log grep plus manual ioreg showing a different holder than the last log line.
 - **Would have caught earlier**: the DEF-277 logging lived inside a nested thread function and had no test for its state transitions; a list of transitions (off→on, on→off, holder A→B, unknown→named) would have shown the missing two.
 
+## DEF-284 — Herald spoke into a dictation that began during the STT model load (FIXED 2026-12-02)
+
+- **Date**: 2026-12-02
+- **Category**: timing
+- **Severity**: S2
+- **Symptom**: Franz: TTS started although he was dictating. Dictation 06:09:39–06:09:50 CET (hands-free double-tap, 3 s after the keepalive watchdog restarted the listener), Herald playback from 06:09:45 to 06:09:50.
+- **Root cause**: `RecordingStateMachine.start()` called `preload_model()` before it signalled Herald. The start-preload held `_mlx_lock` for the whole load (11.2 s), `preload_model()` waited for that lock, so `herald-pause`, the recording flag, the target snapshot and the media pause came only at 06:09:50. The wait ran on the PTT event-tap thread, consistent with the two "CGEventTap was disabled by macOS" warnings at 06:09:49/50. Ruled out: a flag written and then deleted by startup cleanup; `[recording] Started` (printed after the flag write) appears only after `MLX model loaded`.
+- **Fix**: the recording flag and the IPC state are written right after `is_recording` is set, `set_recording(True)` runs before the preload, and `preload_model()` no longer waits: if the lock is busy, a thread waits and then refreshes or loads. Tests in `tests/test_def284_tts_during_dictation.py`.
+- **Related**: DEF-285, the same restart deleted `herald-mute` (`_acquire_singleton()` treats it as a stale flag), so a Herald mute set at 06:09:18 was gone and the message was played instead of dropped.
+- **Found by**: Franz's report; herald-debug.log against heyvox.log.
+- **Would have caught earlier**: a test that starts a recording while `_mlx_lock` is held. The guard tests for `preload_model()` covered loaded and unloaded, not "loading". The comment "before any blocking work" in `start()` was not enforced by a test.
+
+## DEF-285 — Listener restart silently lifted the Herald mute (FIXED 2026-12-02)
+
+- **Date**: 2026-12-02
+- **Category**: state-pollution
+- **Severity**: S2
+- **Symptom**: Herald muted at 06:09:18 CET, messages dropped at 06:09:30; after the automatic keepalive restart at 06:09:36 the next message was played (into a dictation, DEF-284).
+- **Root cause**: two places removed `herald-mute` on service start: `_acquire_singleton()` listed it as a stale flag, and `start_worker()` → `set_verbosity("full")` clears it. Both date from when only the user restarted the listener; watchdogs (keepalive, DEF-209/210/213/282) now do it on their own.
+- **Fix**: the flag is off the cleanup list, and `set_verbosity(..., keep_mute=True)` on service start leaves it. Choosing a verbosity still unmutes. Because a mute now outlives restarts, the menu-bar speaker icon shows the flag (before: only `verbosity=skip`) and the menu item unmutes it in one click. Tests in `tests/test_def285_mute_survives_restart.py`. Other verbosity levels still reset to the config on start (DEF-228). Owner decision F3 a, 2026-12-02.
+- **Found by**: log review for DEF-284.
+- **Would have caught earlier**: when a watchdog restart was added, a check of which state `_acquire_singleton()` deletes. `test_stale_flags.py` listed the mute flag as cleanup and only tested `os.remove` itself, not the startup code.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
