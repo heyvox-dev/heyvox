@@ -278,8 +278,6 @@ def detect_language(text: str) -> tuple[str, str | None]:
     return "en-us", None
 
 
-GERMAN_SPEECH_NOTICE = "The spoken summary was written in German, so it is not read aloud."
-
 _GERMAN_FUNCTION_WORDS = frozenset(
     "der die das und ist nicht ich du wir sie es ein eine einen mit für auf "
     "zu den dem des von im ist sind bin hat habe haben kein keine noch auch "
@@ -603,17 +601,15 @@ class HeraldWorker:
             log.info("TTS lang promoted: %s → de (German function words)", lang)
             lang, lang_voice = "de", None
         if allowed is not None and "de" not in allowed and german_text:
-            # A German sentence read by an English voice is unintelligible.
-            # Replace it with a short English notice so the user still hears
-            # that the session finished. Checked independently of
-            # detect_language(), which misses German without umlauts.
+            # A German sentence read by an English voice is unintelligible,
+            # and an announcement about it is noise. Stay silent. Checked
+            # independently of detect_language(), which misses German
+            # without umlauts.
             log.info(
-                "TTS German text replaced by notice (allowlist=%s): %r",
+                "TTS German text skipped (allowlist=%s): %r",
                 sorted(allowed), speech[:80],
             )
-            speech = GERMAN_SPEECH_NOTICE
-            mood = "neutral"
-            lang, lang_voice = next(iter(allowed), "en-us"), None
+            return True
         elif allowed is not None and lang not in allowed:
             demoted = next(iter(allowed), "en-us")
             log.info("TTS lang demoted: %s → %s (allowlist=%s)", lang, demoted, sorted(allowed))

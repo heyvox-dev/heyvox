@@ -220,14 +220,12 @@ class TestRouting:
         (text, _voice, lang, speed), = worker.calls
         assert (text, lang, speed) == (speech, "en-us", 1.2)
 
-    def test_reply_language_en_keeps_notice(self, worker, monkeypatch):
-        from heyvox.herald.worker import GERMAN_SPEECH_NOTICE
-
+    def test_reply_language_en_skips_german(self, worker, monkeypatch):
         monkeypatch.setenv("HEYVOX_TTS_LANGS", "en-us")
         with patch("heyvox.herald.worker._tts_config",
                    return_value=_cfg(reply_language="en", german_engine="kikiri")):
             worker.process_response(f"<tts>{GERMAN}</tts>")
-        assert worker.calls[0][0] == GERMAN_SPEECH_NOTICE
+        assert worker.calls == []
 
     def test_qwen_remains_default_german_engine(self, worker, monkeypatch):
         monkeypatch.setenv("HEYVOX_TTS_LANGS", "en-us,de")
