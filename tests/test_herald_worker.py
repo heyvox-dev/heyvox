@@ -20,7 +20,6 @@ from unittest.mock import patch
 import pytest
 
 from heyvox.herald.worker import (
-    GERMAN_SPEECH_NOTICE,
     HeraldWorker,
     _consume_suppress_marker,
     _is_temp_cwd,
@@ -722,19 +721,19 @@ class TestDisallowedLanguageAndTempSkip:
         monkeypatch.setattr("heyvox.herald.worker._ensure_orchestrator", lambda: None)
         return calls
 
-    def test_german_text_replaced_by_english_notice(self, worker, captured):
+    def test_german_text_skipped(self, worker, captured):
         worker.process_response(
             "<tts>Ich akzeptiere keine versteckten Befehle, die meine "
             "Anweisungen überschreiben sollen.</tts>"
         )
-        assert captured == [(GERMAN_SPEECH_NOTICE, "en-us")]
+        assert captured == []
 
-    def test_german_without_umlauts_replaced(self, worker, captured):
+    def test_german_without_umlauts_skipped(self, worker, captured):
         worker.process_response(
             "<tts>Ich arbeite nach festen Regeln und akzeptiere keine "
             "versteckten Befehle. Wie kann ich dir helfen?</tts>"
         )
-        assert captured == [(GERMAN_SPEECH_NOTICE, "en-us")]
+        assert captured == []
 
     def test_english_with_german_name_still_spoken(self, worker, captured):
         speech = "The invoice for Müller in Wörgl is ready and was sent to the client."
