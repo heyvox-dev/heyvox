@@ -1203,6 +1203,18 @@
 - **Found by**: log review for DEF-284.
 - **Would have caught earlier**: when a watchdog restart was added, a check of which state `_acquire_singleton()` deletes. `test_stale_flags.py` listed the mute flag as cleanup and only tested `os.remove` itself, not the startup code.
 
+## DEF-286 — Hush in a second browser: host refused the connection, then every pause reported "0 paused" (FIXED 2026-12-19)
+
+- **Date**: 2026-12-19
+- **Category**: integration
+- **Severity**: S2
+- **Symptom**: after switching to a WebKit-based browser that loads Chrome extensions, YouTube kept playing during dictation. With Hush loaded there, 41 pause commands in hush.log, none with a paused tab. In one probe a playing video stood still seconds after the command while Hush reported `pausedCount: 0`, so nothing would be resumed.
+- **Root cause**: (1) confirmed: that browser ignores the manifest `key` and derives the extension ID from the folder path; `install.sh` and `install_hush_host()` wrote a single allowed origin, so the native host was refused. (2) not proven: `chrome.tabs.sendMessage()` returns the first frame's reply, and with `all_frames: true` a media-less iframe can answer before the page (reproduced in a harness). Against it as the only cause: the live check shows `audible: true`, and the old code would then have muted and recorded the tab instead of returning an empty list. The extension and the tab were also reloaded before the live check, which may have contributed.
+- **Fix**: both installers allow the entered ID, the `key` ID and the path IDs. `runInFrames()` in `background.js` collects the result of every frame via `scripting.executeScript()`, with `sendMessage` as fallback. An empty pause now carries `_seen` (counts of tabs, audible tabs, recognised tabs; no titles or addresses), so hush.log tells "nothing playing" from "not recognised". Tests in `tests/test_def286_hush_frames_and_ids.py`.
+- **Live check**: 2026-12-19 09:14 CET, YouTube in the second browser, two dictation cycles: paused via content script (2 frames answered), resumed with `played: 1`, no errors.
+- **Found by**: Franz's report; hush.log.
+- **Would have caught earlier**: a test of `background.js` with more than one frame (DEF-125 had already noted "only the first reply wins" in a comment and added a diagnostic, not a fix).
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.

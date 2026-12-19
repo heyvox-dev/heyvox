@@ -290,7 +290,9 @@ async function pauseAllTabs() {
   await Promise.allSettled(
     nowPlaying.map(async (tab) => {
       let method = 'content-script';
-      const result = await sendToContentScript(tab.id, { action: 'pause-media' });
+      const result = mergePauseResults(
+        await runInFrames(tab.id, { action: 'pause-media' })
+      );
       // DEF-125: result is now {count, total, skipped, host, frame} (object)
       // for any responding content script. Legacy number return (or null on
       // unreachable tabs) falls through the typeof check.
@@ -303,6 +305,7 @@ async function pauseAllTabs() {
           cs_skipped: result.skipped,
           cs_host: result.host,
           cs_frame: result.frame,
+          cs_frames: result.frames,
         });
       } else if (typeof result === 'number') {
         count = result;
@@ -340,6 +343,18 @@ async function pauseAllTabs() {
   console.log('[Hush] pause diagnostic:', JSON.stringify(pauseDiag));
   const resp = buildStatusResponse('paused');
   resp._pause = pauseDiag;
+  if (paused.length === 0) {
+    // DEF-286: an empty result looked the same for "nothing is playing" and
+    // "the tab was not recognised". Counts only — no titles or addresses.
+    resp._seen = {
+      tabs: tabs.length,
+      scriptable: tabs.filter((t) => isScriptableUrl(t.url)).length,
+      audible: tabs.filter((t) => t.audible === true).length,
+      audibleKnown: tabs.filter((t) => typeof t.audible === 'boolean').length,
+      playing: nowPlaying.length,
+      cs: [...csDiagByTab.values()],
+    };
+  }
   return resp;
 }
 
@@ -365,16 +380,14 @@ async function resumeAllPausedTabs(rewindSecs = 0, fadeInMs = 0) {
         // we at least leave the diagnostic in the response so the regression
         // is visible in hush.log instead of a silent stuck pause.
         await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
-        const playDiag = await sendToContentScript(tabId, {
-          action: 'play-if-paused',
-        });
+        const playDiag = mergePlayResults(
+          await runInFrames(tabId, { action: 'play-if-paused' })
+        );
         return { tabId, method: 'tab-mute', unmuted: true, play_diag: playDiag };
       }
-      const diag = await sendToContentScript(tabId, {
-        action: 'resume-media',
-        rewindSecs,
-        fadeInMs,
-      });
+      const diag = mergePlayResults(
+        await runInFrames(tabId, { action: 'resume-media', rewindSecs, fadeInMs })
+      );
       return { tabId, method: info.method ?? 'content-script', diag };
     })
   );
@@ -403,7 +416,7 @@ async function pauseSingleTab(tabId) {
     return { error: `Tab ${tabId} not found` };
   }
 
-  await sendToContentScript(tabId, { action: 'pause-media' });
+  await runInFrames(tabId, { action: 'pause-media' });
 
   pausedTabs.set(tabId, {
     title: tab.title ?? '',
@@ -431,9 +444,9 @@ async function resumeSingleTab(tabId, rewindSecs = 0, fadeInMs = 0) {
   if (info.method === 'tab-mute') {
     // DEF-119: see resumeAllPausedTabs comment.
     await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
-    await sendToContentScript(tabId, { action: 'play-if-paused' });
+    await runInFrames(tabId, { action: 'play-if-paused' });
   } else {
-    await sendToContentScript(tabId, {
+    await runInFrames(tabId, {
       action: 'resume-media',
       rewindSecs,
       fadeInMs,
@@ -507,8 +520,8 @@ async function findPlayingTabs(tabs) {
   const results = await Promise.allSettled(
     tabs.map(async (tab) => {
       if (!tab.id || !isScriptableUrl(tab.url)) return null;
-      const isPlaying = await sendToContentScript(tab.id, { action: 'query-media' });
-      return isPlaying ? tab : null;
+      const answers = await runInFrames(tab.id, { action: 'query-media' });
+      return answers?.some((a) => a === true) ? tab : null;
     })
   );
 
@@ -558,6 +571,77 @@ async function sendToContentScript(tabId, message) {
       return null;
     }
   }
+}
+
+/**
+ * Runs a media command in every frame of a tab and returns one answer per
+ * frame that has the content script.
+ *
+ * DEF-286: chrome.tabs.sendMessage() reaches all frames but returns only the
+ * first reply. When a media-less iframe answers before the page itself, a
+ * pause that worked is reported as count=0, is never recorded, and is never
+ * resumed. executeScript() returns every frame's result.
+ * @param {number} tabId
+ * @param {object} message
+ * @returns {Promise<any[]|null>} per-frame results; null if the tab is unreachable
+ */
+async function runInFrames(tabId, message) {
+  const target = { tabId, allFrames: true };
+  const run = async () => {
+    const results = await chrome.scripting.executeScript({
+      target,
+      func: (msg) => globalThis.__hushHandleMedia?.(msg) ?? null,
+      args: [message],
+    });
+    return (results ?? [])
+      .map((r) => r?.result)
+      .filter((r) => r !== null && r !== undefined);
+  };
+
+  try {
+    let answers = await run();
+    if (answers.length === 0) {
+      // Tab was open before the extension was loaded — inject and retry once.
+      await chrome.scripting.executeScript({ target, files: ['content.js'] });
+      answers = await run();
+    }
+    if (answers.length > 0) return answers;
+  } catch (err) {
+    console.warn('[Hush] runInFrames failed, using sendMessage:', String(err));
+  }
+  const single = await sendToContentScript(tabId, message);
+  return single === null || single === undefined ? null : [single];
+}
+
+/**
+ * Merges per-frame pause results: counts add up; host/frame name the frame
+ * that held the playing media (else the first one that answered).
+ * @param {any[]|null} answers
+ * @returns {object|null}
+ */
+function mergePauseResults(answers) {
+  if (answers === null) return null;
+  const objs = answers.filter((a) => typeof a === 'object');
+  const lead = objs.find((a) => a.count > 0) ?? objs[0] ?? {};
+  const sum = (key) => objs.reduce((n, a) => n + (Number(a[key]) || 0), 0);
+  return {
+    count: sum('count'),
+    total: sum('total'),
+    skipped: objs.flatMap((a) => a.skipped ?? []),
+    host: lead.host,
+    frame: lead.frame,
+    frames: answers.length,
+  };
+}
+
+/**
+ * Picks the play diagnostic of the frame that actually had something to do.
+ * @param {any[]|null} answers
+ * @returns {object|null}
+ */
+function mergePlayResults(answers) {
+  if (answers === null) return null;
+  return answers.find((a) => a?.attempted > 0) ?? answers[0] ?? null;
 }
 
 // ---------------------------------------------------------------------------

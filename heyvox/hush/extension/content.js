@@ -418,35 +418,46 @@
   // Message listener
   // ---------------------------------------------------------------------------
 
+  /**
+   * Runs one media command in this frame. Also called directly by
+   * background.js via scripting.executeScript(), which collects the answer of
+   * every frame (DEF-286); hence the hook on globalThis. Content scripts run
+   * in an isolated world, so the page itself cannot see it.
+   * @param {{action: string, rewindSecs?: number, fadeInMs?: number}} message
+   * @returns {any} result, or a promise of it; undefined for other actions
+   */
+  function handleMedia(message) {
+    switch (message.action) {
+      case 'query-media':
+        return isAnyMediaPlaying();
+      case 'pause-media':
+        // DEF-125: returns {count, total, skipped, host, frame} so the
+        // background script can forward the diagnostic into hush.log.
+        return pauseAllMedia();
+      case 'resume-media':
+        return resumeAllMedia(message.rewindSecs || 0, message.fadeInMs || 0);
+      case 'play-if-paused':
+        // DEF-119: post-unmute recovery for tab-mute pauses.
+        return playIfPaused();
+      default:
+        return undefined;
+    }
+  }
+  globalThis.__hushHandleMedia = handleMedia;
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.action !== 'string') return false;
 
     switch (message.action) {
       case 'query-media':
-        sendResponse(isAnyMediaPlaying());
+      case 'pause-media':
+        sendResponse(handleMedia(message));
         return false;
 
-      case 'pause-media': {
-        // DEF-125: now returns {count, total, skipped, host, frame} so the
-        // background script can forward the diagnostic into hush.log. The
-        // .count field preserves the historical "truthy = success" contract.
-        const result = pauseAllMedia();
-        sendResponse(result);
-        return false;
-      }
-
-      case 'resume-media': {
-        const rewind = message.rewindSecs || 0;
-        const fade = message.fadeInMs || 0;
-        resumeAllMedia(rewind, fade).then((diag) => sendResponse(diag));
+      case 'resume-media':
+      case 'play-if-paused':
+        handleMedia(message).then((diag) => sendResponse(diag));
         return true; // async response
-      }
-
-      case 'play-if-paused': {
-        // DEF-119: post-unmute recovery for tab-mute pauses.
-        playIfPaused().then((diag) => sendResponse(diag));
-        return true; // async response
-      }
 
       case 'type-text': {
         const ok = insertText(message.text || '');
