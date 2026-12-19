@@ -122,19 +122,27 @@ while true; do
 done
 
 # ── Step 4: patch allowed_origins in the temp manifest ───────────────────────
-python3 - "${EXT_ID}" "${MANIFEST_TMP}" <<'PYEOF'
-import json, sys
-ext_id, path = sys.argv[1], sys.argv[2]
-origin = f"chrome-extension://{ext_id}/"
+# Besides the pasted ID, allow the IDs Hush gets in other browsers that read
+# this manifest: the template's (from the manifest "key") and the one derived
+# from the folder path (browsers that ignore "key"). Same scheme as
+# path_extension_id() in heyvox/hush/__init__.py.
+python3 - "${EXT_ID}" "${MANIFEST_TMP}" "${EXT_STABLE_HOME}" "${EXT_SRC}" <<'PYEOF'
+import hashlib, json, sys
+ext_id, path, *ext_dirs = sys.argv[1:]
+def path_id(d):
+    digest = hashlib.sha256(d.encode()).hexdigest()[:32]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest)
 with open(path) as f:
     manifest = json.load(f)
-manifest["allowed_origins"] = [origin]
+origins = [f"chrome-extension://{ext_id}/", *manifest["allowed_origins"]]
+origins += [f"chrome-extension://{path_id(d)}/" for d in ext_dirs]
+manifest["allowed_origins"] = list(dict.fromkeys(origins))
 with open(path, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")
 PYEOF
 
-success "allowed_origins set to: chrome-extension://${EXT_ID}/"
+success "allowed_origins set for ${EXT_ID} and the IDs of the extension folder"
 
 # ── Step 5: install the manifest ─────────────────────────────────────────────
 info "Creating NativeMessagingHosts directory (if needed)..."

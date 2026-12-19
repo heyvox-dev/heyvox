@@ -4,6 +4,7 @@ Chrome extension + native messaging host that pauses/resumes browser media
 (YouTube, Spotify Web, etc.) during TTS playback and voice recording.
 """
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -24,7 +25,31 @@ _NMH_DIR = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
 _NMH_MANIFEST = _NMH_DIR / "com.hush.bridge.json"
 
 
-def install_hush_host(extension_id: str = "khaokodhclonjnbdnbcgdggffnnmpnim") -> tuple[bool, str]:
+# ID Chrome derives from the "key" in extension/manifest.json.
+DEFAULT_EXTENSION_ID = "khaokodhclonjnbdnbcgdggffnnmpnim"
+
+
+def path_extension_id(extension_dir: Path) -> str:
+    """Extension ID a browser derives from the folder of an unpacked extension.
+
+    Chromium's scheme: SHA-256 of the absolute path, first 32 hex digits
+    mapped to a-p. Browsers that ignore the manifest "key" use this ID.
+    """
+    digest = hashlib.sha256(str(extension_dir).encode()).hexdigest()[:32]
+    return "".join(chr(ord("a") + int(c, 16)) for c in digest)
+
+
+def allowed_extension_ids(extension_id: str) -> list[str]:
+    """IDs under which Hush may reach the native host, without duplicates."""
+    return list(dict.fromkeys([
+        extension_id,
+        DEFAULT_EXTENSION_ID,
+        path_extension_id(_STABLE_HOST_DIR / "extension"),
+        path_extension_id(HUSH_EXTENSION),
+    ]))
+
+
+def install_hush_host(extension_id: str = DEFAULT_EXTENSION_ID) -> tuple[bool, str]:
     """Install Hush native messaging host to a stable path.
 
     Copies hush_host.py from the package to ~/.config/heyvox/hush/ and writes
@@ -49,7 +74,9 @@ def install_hush_host(extension_id: str = "khaokodhclonjnbdnbcgdggffnnmpnim") ->
         "description": "Hush native messaging host for media control",
         "path": str(dest),
         "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{extension_id}/"],
+        "allowed_origins": [
+            f"chrome-extension://{i}/" for i in allowed_extension_ids(extension_id)
+        ],
     }
     with open(_NMH_MANIFEST, "w") as f:
         json.dump(manifest, f, indent=2)

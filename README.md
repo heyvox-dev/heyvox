@@ -177,6 +177,9 @@ Hush is a Chrome extension that pauses browser media during recording and TTS.
    bash heyvox/hush/scripts/install.sh
    ```
 
+Other browsers that load Chrome extensions and read Chrome's native messaging
+folder work too: load the folder the install script prints.
+
 Hush is optional — without it, HeyVox falls back to native MediaRemote for Spotify/Apple Music, or media key simulation.
 
 ## MCP Tools
