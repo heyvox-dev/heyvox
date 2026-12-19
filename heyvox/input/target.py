@@ -28,7 +28,7 @@ import subprocess  # Module-level per Fact 5 — test patches via
                    # monkeypatch.setattr("heyvox.input.target.subprocess.run", ...)
                    # only intercept when subprocess is imported at module scope.
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
@@ -95,6 +95,9 @@ def _log(msg: str) -> None:
 
 # AX roles that accept text input
 _TEXT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXWebArea", "AXComboBox"})
+# A web area is a whole document: it may be editable itself, but focus on it
+# usually means that no input inside it has focus (DEF-287).
+_INPUT_ROLES = _TEXT_ROLES - {"AXWebArea"}
 
 # Type alias for role-path hops
 RoleHop = tuple[str, int]  # (role, child-index-among-siblings)
@@ -157,6 +160,11 @@ class TargetLock:
       - leaf_axid / leaf_title / leaf_description: AX tie-breakers for re-find
       - workspace_id / session_id: from the app profile's WorkspaceProvider
         (None for apps without workspace management)
+
+    leaf_element is the AX handle of the captured input itself. It does not
+    survive an app restart or a re-created field, but while it lives it is the
+    only proof of identity that a changing title/description cannot break
+    (DEF-287).
     """
 
     app_bundle_id: str
@@ -171,6 +179,7 @@ class TargetLock:
     session_id: Optional[str] = None
     focused_was_text_field: bool = False
     captured_at: float = 0.0               # monotonic timestamp
+    leaf_element: Any = field(default=None, compare=False, repr=False)
     # Advisory-only fields for log readability:
     app_name: str = ""                     # NSRunningApplication.localizedName
 
@@ -517,6 +526,7 @@ def capture_lock(config=None) -> Optional[TargetLock]:
         session_id=session_id,
         focused_was_text_field=focused_was_text_field,
         captured_at=_time.monotonic(),
+        leaf_element=focused if leaf_role in _INPUT_ROLES else None,
         app_name=app_name,
     )
     _log(
@@ -784,12 +794,16 @@ def _poll_live_focus(pid: int):
 _KNOWN_FIELDS: dict[str, tuple[str, str]] = {}
 _FIELD_SEARCH_MAX_NODES = 4000
 _REFOCUS_POLLS = 6
+_MAX_PARENT_HOPS = 100
+_WEB_AREA_TRIES = 6
+_WEB_AREA_WAIT = 0.25
 
 
-def _remember_field(lock) -> None:
+def _remember_field(lock, desc: Optional[str] = None) -> None:
+    """`desc`: the field's live description, when it differs from the lock's."""
     bundle_id = getattr(lock, "app_bundle_id", "")
     role = getattr(lock, "leaf_role", "")
-    desc = getattr(lock, "leaf_description", None)
+    desc = desc or getattr(lock, "leaf_description", None)
     if bundle_id and role in _TEXT_ROLES and desc:
         _KNOWN_FIELDS[bundle_id] = (role, desc)
 
@@ -849,10 +863,59 @@ def _find_fields(window, role: str, desc: str) -> tuple[list, int]:
     return matches, nodes
 
 
-def _refocus_field(pid: int, window_number: int, role: str, desc: str):
+def _is_inside(element, container) -> bool:
+    """True if `container` is an AX ancestor of `element`."""
+    from ApplicationServices import AXUIElementCopyAttributeValue as _copy
+
+    for _ in range(_MAX_PARENT_HOPS):
+        err, element = _copy(element, "AXParent", None)
+        if err != 0 or element is None:
+            return False
+        if element == container:
+            return True
+    return False
+
+
+def _refocus_element(pid: int, element) -> bool:
+    """DEF-287: focus the captured input by its own AX handle. True once the app
+    reports exactly this element as focused. A field that is gone or hidden does
+    not take the focus, so this returns False. Never raises."""
+    try:
+        from ApplicationServices import (
+            AXUIElementCreateApplication,
+            AXUIElementCopyAttributeValue,
+            AXUIElementSetAttributeValue,
+        )
+
+        _ts = _time.monotonic()
+        ax_app = AXUIElementCreateApplication(pid)
+        err = AXUIElementSetAttributeValue(element, "AXFocused", True)
+        if err != 0:
+            _log(f"[refocus] captured field is not focusable (err={err})")
+            return False
+        for _ in range(_REFOCUS_POLLS):
+            _time.sleep(0.05)
+            err, focused = AXUIElementCopyAttributeValue(
+                ax_app, "AXFocusedUIElement", None
+            )
+            if err == 0 and focused is not None and focused == element:
+                _log(
+                    f"[refocus] focused the captured field "
+                    f"{(_time.monotonic() - _ts) * 1000:.0f}ms"
+                )
+                return True
+        _log("[refocus] focus did not move to the captured field")
+        return False
+    except Exception as e:
+        _log(f"[refocus] exception: {e!r}")
+        return False
+
+
+def _refocus_field(pid: int, window_number: int, role: str, desc: str, inside=None):
     """DEF-271: focus the one field in the target window that has this role and
-    AXDescription. Returns the element once the app reports it as focused, else
-    None (zero or several candidates, or the focus did not move). Never raises."""
+    AXDescription (and, if given, lies inside the element `inside`). Returns the
+    element once the app reports it as focused, else None (zero or several
+    candidates, or the focus did not move). Never raises."""
     try:
         from ApplicationServices import (
             AXUIElementCreateApplication,
@@ -874,6 +937,9 @@ def _refocus_field(pid: int, window_number: int, role: str, desc: str):
         if len(matches) != 1:
             return None
         field = matches[0]
+        if inside is not None and not _is_inside(field, inside):
+            _log("[refocus] candidate lies outside the focused document")
+            return None
         AXUIElementSetAttributeValue(field, "AXFocused", True)
         for _ in range(_REFOCUS_POLLS):
             _time.sleep(0.05)
@@ -975,17 +1041,71 @@ def _try_activate_and_recapture(lock) -> bool:
         return False
 
 
+def _recover_from_web_area(lock, web_area):
+    """DEF-287: live focus is on a whole document although an input was captured.
+
+    Chromium parks focus there while an app rebuilds its view (Orca: 1-2 s; the
+    old input is gone, the new one takes focus by itself). Wait for that, and
+    put the focus back on the captured input if this document holds it. Any
+    other web area may be an editor of its own (rich-text frame, embedded page):
+    the input is not inside it, so it keeps focus.
+
+    Returns (focused, role); still the web area if nothing was recovered.
+    """
+    from ApplicationServices import (
+        AXUIElementCreateApplication,
+        AXUIElementCopyAttributeValue,
+    )
+
+    _log(
+        f"[live-focus] focus is on a web area, captured {lock.leaf_role} "
+        f"(app={lock.app_name}): {_describe_element(web_area)}"
+    )
+    captured = getattr(lock, "leaf_element", None)
+    desc = getattr(lock, "leaf_description", None)
+    pid = lock.app_pid
+    ax_app = AXUIElementCreateApplication(pid)
+    focused, role = web_area, "AXWebArea"
+    for _ in range(_WEB_AREA_TRIES):
+        if (
+            captured is not None
+            and _is_inside(captured, focused)
+            and _refocus_element(pid, captured)
+        ):
+            return captured, lock.leaf_role
+        if desc:
+            found = _refocus_field(
+                pid, getattr(lock, "window_number", 0), lock.leaf_role, desc,
+                inside=focused,
+            )
+            if found is not None:
+                return found, lock.leaf_role
+        _time.sleep(_WEB_AREA_WAIT)
+        err, live = AXUIElementCopyAttributeValue(ax_app, "AXFocusedUIElement", None)
+        if err != 0 or live is None:
+            continue
+        err, live_role = AXUIElementCopyAttributeValue(live, "AXRole", None)
+        focused, role = live, (str(live_role) if err == 0 and live_role else "")
+        if role != "AXWebArea":
+            _log(f"[live-focus] focus moved on to {role!r}")
+            break
+    return focused, role
+
+
 def _live_focus_matches_lock(lock) -> bool:
     """Tier 1b: is the app's LIVE focused field the one captured at record start?
 
     For deep Chromium trees the role-path (MAX_ROLE_PATH_HOPS) cannot reach the
-    leaf, so Tier 1 never applies; the tie-breakers captured with the lock
-    (AXIdentifier / AXTitle / AXDescription) are the only identity we have.
-    Match only when the lock carries at least one tie-breaker and the live
-    element has the same role and every captured tie-breaker value — an app with
-    several inputs (Orca: "Send a message…" vs "Find files") must not get the
-    transcript in the wrong one. No tie-breaker captured = cannot tell fields
-    apart = no match (stays fail-closed).
+    leaf, so Tier 1 never applies. Identity is proven in this order:
+
+    1. The live element IS the captured one (DEF-287). Its title and description
+       may have changed meanwhile: Orca shows the suggested next message there,
+       and that text changes when the agent finishes a turn.
+    2. The handle proves nothing (field re-created, or none captured): same role
+       and every captured tie-breaker value (AXIdentifier / AXTitle /
+       AXDescription). An app with several inputs (Orca: "Send a message…" vs
+       "Find files") must not get the transcript in the wrong one. No
+       tie-breaker captured = cannot tell fields apart = no match.
     """
     expected = {
         "AXIdentifier": getattr(lock, "leaf_axid", None),
@@ -993,26 +1113,33 @@ def _live_focus_matches_lock(lock) -> bool:
         "AXDescription": getattr(lock, "leaf_description", None),
     }
     expected = {k: v for k, v in expected.items() if v}
+    captured = getattr(lock, "leaf_element", None)
     pid = getattr(lock, "app_pid", 0)
-    if not expected or not pid or not getattr(lock, "leaf_role", ""):
+    if not pid or not getattr(lock, "leaf_role", ""):
+        return False
+    if not expected and captured is None:
         return False
     try:
         focused, role_str = _poll_live_focus(pid)
-        if (focused is None or role_str not in _TEXT_ROLES) and expected.get(
-            "AXDescription"
-        ):
-            # DEF-271: focus left every text field (or the app reports none,
-            # DEF-270) — the captured field itself may still be there; focus it
-            # by the lock's own identity. A different text field keeps focus.
+        # DEF-271: focus left every text field (or the app reports none,
+        # DEF-270) — the captured field itself may still be there; focus it
+        # again. A different text field keeps focus.
+        if role_str == "AXWebArea" and lock.leaf_role in _INPUT_ROLES:
+            focused, role_str = _recover_from_web_area(lock, focused)
+        elif focused is None or role_str not in _TEXT_ROLES:
             if focused is not None:
                 _log(
                     f"[live-focus] focused element is not a text field "
                     f"(app={lock.app_name}): {_describe_element(focused)}"
                 )
-            refocused = _refocus_field(
-                pid, getattr(lock, "window_number", 0), lock.leaf_role,
-                expected["AXDescription"],
-            )
+            refocused = None
+            if captured is not None and _refocus_element(pid, captured):
+                refocused = captured
+            elif expected.get("AXDescription"):
+                refocused = _refocus_field(
+                    pid, getattr(lock, "window_number", 0), lock.leaf_role,
+                    expected["AXDescription"],
+                )
             if refocused is not None:
                 focused, role_str = refocused, lock.leaf_role
         if focused is None or role_str != lock.leaf_role:
@@ -1027,13 +1154,24 @@ def _live_focus_matches_lock(lock) -> bool:
             "AXTitle": live_title,
             "AXDescription": live_desc,
         }
-        for attr, want in expected.items():
-            if live[attr] != want:
-                _log(
-                    f"[live-focus] no match: {attr} live={live[attr]!r} vs "
-                    f"lock={want!r} (app={lock.app_name})"
-                )
-                return False
+        changed = [attr for attr, want in expected.items() if live[attr] != want]
+        if captured is not None and focused == captured:
+            _log(
+                f"[live-focus] match: {lock.leaf_role} same element"
+                + (f", changed: {', '.join(changed)}" if changed else "")
+                + f" (app={lock.app_name})"
+            )
+            _remember_field(lock, live_desc)
+            return True
+        if changed or not expected:
+            attr = changed[0] if changed else "no tie-breaker"
+            _log(
+                f"[live-focus] no match: {attr} live={live.get(attr)!r} vs "
+                f"lock={expected.get(attr)!r} "
+                f"element={'other' if captured is not None else 'not captured'} "
+                f"(app={lock.app_name})"
+            )
+            return False
         _log(f"[live-focus] match: {lock.leaf_role} {expected} (app={lock.app_name})")
         _remember_field(lock)
         return True

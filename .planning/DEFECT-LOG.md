@@ -1215,6 +1215,18 @@
 - **Found by**: Franz's report; hush.log.
 - **Would have caught earlier**: a test of `background.js` with more than one frame (DEF-125 had already noted "only the first reply wins" in a comment and added a diagnostic, not a fix).
 
+## DEF-287 — Dictation into Orca ended on the clipboard: changed input title, focus on the web area (FIXED 2026-12-19, issue #87)
+
+- **Date**: 2026-12-19 (occurrences 2026-12-18 17:43 and 2026-12-19 09:26 CET)
+- **Category**: integration
+- **Severity**: S2
+- **Symptom**: 2 of about 30 pastes into Orca were refused with `multi_field_no_shortcut` although app and workspace had not changed; the transcript stayed on the clipboard.
+- **Root cause**: (1) `_live_focus_matches_lock` treated AXTitle and AXDescription as identity. In Orca both carry the input's placeholder, and Orca replaces it with a suggested next message. Confirmed with a read-only observer: the text changed 5 times while the AX element stayed the same. (2) Live focus was the `AXWebArea`. That role is in `_TEXT_ROLES`, so the DEF-271 refocus step, which runs only for non-text roles, was skipped. The observer saw this state for 1-2 s while Orca rebuilds its view: the old input is gone, a new one appears and takes focus. What triggered the rebuild at 09:26 is not known.
+- **Fix**: the lock keeps the AX handle of the captured input (`leaf_element`, inputs only, not web areas). The same live element matches whatever its title says; otherwise all tie-breakers must match as before. For focus on a web area, `_recover_from_web_area` tries for about 2 s: focus the captured input, else the unique input with the captured description, both only if they lie inside that web area, or follow the focus when the app moves it on. Another web area (embedded page, rich-text frame) keeps focus. Tests in `tests/test_def287_changing_title_and_web_area.py`; 5 of them fail with the old logic.
+- **Remaining limit**: an input that was re-created and shows a different text at the same time is still refused, because it cannot be told from another input.
+- **Found by**: log review of refused pastes (issue #87).
+- **Would have caught earlier**: a test that changes the title between capture and paste. DEF-259 had already shown that Orca's description is a placeholder, but the match kept using it as identity.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
