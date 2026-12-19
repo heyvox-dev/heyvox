@@ -8,6 +8,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- German TTS engine `zonos` (`tts.german_engine: zonos`): two female voices,
+  `tts.zonos_voice: clara` (default) or `liesel`, on ZONOS3-Mini through
+  Zyphra's MLX server. Install once with
+  `python -m heyvox.herald.zonos prepare` (2.3 GB in the cache folder, own
+  virtualenv). The daemon starts with the first German text (about 6 s to the
+  first sound, below 1.1 s after that), uses about 2.3 GB of memory and ends
+  after `tts.zonos_idle_timeout` seconds (default 600). English dev terms are
+  respelled by `lexicon_de_zonos.yaml` plus the user file
+  `tts-lexicon-de-zonos.yaml`.
 - STT engine `parakeet` (`stt.local.engine: parakeet`): NVIDIA Parakeet TDT
   0.6B v3 via sherpa-onnx, CPU int8, multilingual. On real German dictations
   it decoded 3–15 s clips in 0.1–0.4 s versus 0.8–0.9 s for MLX

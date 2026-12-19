@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 
 _SHIPPED_LEXICON = Path(__file__).with_name("lexicon_de.yaml")
 USER_LEXICON_NAME = "tts-lexicon-de.yaml"
+# ZONOS reads most loanwords as written, so it has its own short lexicon.
+_SHIPPED_LEXICON_ZONOS = Path(__file__).with_name("lexicon_de_zonos.yaml")
+USER_LEXICON_NAME_ZONOS = "tts-lexicon-de-zonos.yaml"
 
 # Written abbreviation -> spoken form. Matched with flexible inner spacing.
 _ABBREVIATIONS = {
@@ -109,14 +112,16 @@ def _load_yaml(path: Path) -> dict[str, str]:
     return {str(k): ("" if v is None else str(v)) for k, v in data.items()}
 
 
-def _user_lexicon_path() -> Path | None:
-    env = os.environ.get("HEYVOX_TTS_LEXICON_DE")
+def _user_lexicon_path(
+    env_name: str = "HEYVOX_TTS_LEXICON_DE", file_name: str = USER_LEXICON_NAME
+) -> Path | None:
+    env = os.environ.get(env_name)
     if env:
         return Path(env)
     try:
         from heyvox.config import CONFIG_DIR
 
-        return Path(CONFIG_DIR) / USER_LEXICON_NAME
+        return Path(CONFIG_DIR) / file_name
     except Exception:
         return None
 
@@ -173,3 +178,12 @@ def apply_lexicon(text: str, rules: list[tuple[re.Pattern, str]] | None = None) 
 def prepare(text: str) -> str:
     """Full German TTS text preparation: normalize, then lexicon."""
     return apply_lexicon(normalize(text))
+
+
+def prepare_zonos(text: str) -> str:
+    """German text preparation for ZONOS3: normalize, then its own lexicon."""
+    entries = _load_yaml(_SHIPPED_LEXICON_ZONOS)
+    path = _user_lexicon_path("HEYVOX_TTS_LEXICON_DE_ZONOS", USER_LEXICON_NAME_ZONOS)
+    if path is not None:
+        entries.update(_load_yaml(path))
+    return apply_lexicon(normalize(text), _compile({k: v for k, v in entries.items() if v}))

@@ -87,7 +87,7 @@ Key features:
 - **Audio ducking** — lowers volume during speech, restores after
 - **Emotional voice switching** — alert/cheerful/thoughtful → different voices
 - **Language detection** — auto-switches German/French/Italian/Chinese/Japanese
-- **German voice** — `tts.german_engine: kikiri` runs kikiri's German Kokoro weights (Martin/Victoria) inside the Kokoro daemon, with a respelling lexicon for English dev terms (`herald/lexicon_de.yaml` + user `tts-lexicon-de.yaml`); `tts.reply_language: de` asks agents (voice_status, `heyvox tts-language`) to write German <tts>
+- **German voice** — `tts.german_engine: kikiri` runs kikiri's German Kokoro weights (Martin/Victoria) inside the Kokoro daemon, with a respelling lexicon for English dev terms (`herald/lexicon_de.yaml` + user `tts-lexicon-de.yaml`); `tts.reply_language: de` asks agents (voice_status, `heyvox tts-language`) to write German <tts>. `german_engine: zonos` uses two female voices (`zonos_voice: clara|liesel`) via Zyphra's ZONOS3-Mini MLX server in its own virtualenv (`herald/zonos.py`, `daemon/zonos-daemon.py`, install with `python -m heyvox.herald.zonos prepare`); voices are passed as reference codes, never as embedding (extra syllables)
 - **Hold queue** — messages from inactive workspaces held until user idle
 - **Media pause** — via Hush (browser) or MediaRemote (native apps)
 

@@ -42,6 +42,7 @@ from heyvox.constants import (
     KOKORO_DAEMON_SOCK,
     QWEN_DAEMON_PID,
     QWEN_DAEMON_SOCK,
+    ZONOS_DAEMON_SOCK,
     HERALD_GENERATING_WAV_PREFIX,
     HERALD_STOP_TS_FILE,
 )
@@ -49,6 +50,7 @@ from heyvox.constants import (
 # Shared TTS helpers — single source of truth for mood detection + verbosity.
 # Both heyvox.herald.worker (hook path) and heyvox.herald.daemon.watcher
 # (polling path) consume from the same module. See DEFECT-LOG P-producer-parity.
+from heyvox.herald import zonos
 from heyvox.herald.tts_helpers import (
     MOOD_VOICES,
     detect_mood,
@@ -129,13 +131,13 @@ def _tts_config():
 
 
 def _german_engine() -> str:
-    """'qwen' (default) or 'kikiri' — config tts.german_engine."""
+    """'qwen' (default), 'kikiri' or 'zonos' — config tts.german_engine."""
     engine = getattr(_tts_config(), "german_engine", "qwen")
-    return engine if engine in ("qwen", "kikiri") else "qwen"
+    return engine if engine in ("qwen", "kikiri", "zonos") else "qwen"
 
 
 def _engine_for_lang(lang: str) -> str:
-    """Return 'qwen', 'kikiri' or 'kokoro' for the given language code."""
+    """Return 'qwen', 'kikiri', 'zonos' or 'kokoro' for the given language code."""
     if lang in QWEN_LANGS:
         return _german_engine()
     return "kokoro"
@@ -683,6 +685,12 @@ class HeraldWorker:
             )
             return speaker if speaker in KIKIRI_SPEAKERS else KIKIRI_DEFAULT_SPEAKER
 
+        if engine == "zonos":
+            voice = os.environ.get("ZONOS_VOICE", "") or getattr(
+                _tts_config(), "zonos_voice", zonos.DEFAULT_VOICE
+            )
+            return voice if voice in zonos.VOICES else zonos.DEFAULT_VOICE
+
         # Mood → default voice for this engine
         if engine == "qwen":
             voice = QWEN_MOOD_VOICES.get(mood, QWEN_DEFAULT_VOICE)
@@ -792,6 +800,11 @@ class HeraldWorker:
                 return True
             log.warning("Kokoro daemon (kikiri) unavailable — falling back to Piper (lang=%s)", lang)
             return self._generate_piper(text, voice, temp_wav, timestamp, lang)
+        if engine == "zonos":
+            if self._generate_zonos(text, voice, temp_wav, timestamp):
+                return True
+            log.warning("ZONOS daemon unavailable — falling back to Piper (lang=%s)", lang)
+            return self._generate_piper(text, voice, temp_wav, timestamp, lang)
         if engine == "qwen":
             if self._generate_qwen(text, voice, lang, speed, temp_wav, timestamp):
                 return True
@@ -851,6 +864,35 @@ class HeraldWorker:
         parts = resp.get("parts", 1)
         log.info("Qwen3 generated %d part(s) in %.2fs", parts, resp.get("duration", 0))
         self._enqueue_remaining_parts(temp_wav, timestamp, parts, "Qwen3")
+        return True
+
+    def _generate_zonos(self, text: str, voice: str, temp_wav: str, timestamp: str) -> bool:
+        """Generate WAV parts via the ZONOS daemon; parts are enqueued as they appear."""
+        if not self._ensure_zonos_daemon():
+            return False
+        watcher_stop = threading.Event()
+        watcher_thread = threading.Thread(
+            target=self._early_enqueue_watcher,
+            args=(temp_wav, timestamp, watcher_stop),
+            daemon=True,
+        )
+        watcher_thread.start()
+        try:
+            resp = self._daemon_request(
+                ZONOS_DAEMON_SOCK, {"text": text, "voice": voice, "output": temp_wav}, timeout=90.0,
+            )
+        except Exception as exc:
+            log.warning("ZONOS daemon request failed: %s", exc)
+            return False
+        finally:
+            watcher_stop.set()
+            watcher_thread.join(timeout=2.0)
+        if not resp.get("ok"):
+            log.warning("ZONOS daemon returned error: %s", resp.get("error"))
+            return False
+        parts = resp.get("parts", 1)
+        log.info("ZONOS generated %d part(s) in %.2fs", parts, resp.get("duration", 0))
+        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "ZONOS")
         return True
 
     def _generate_kokoro(
@@ -1356,12 +1398,59 @@ class HeraldWorker:
                 return s
         return None
 
+    def _ensure_zonos_daemon(self) -> bool:
+        """Ensure the ZONOS daemon answers. Started lazily on the first German text."""
+        def ready() -> bool:
+            try:
+                return bool(self._daemon_request(ZONOS_DAEMON_SOCK, {"action": "ping"}, timeout=90.0).get("ok"))
+            except (OSError, ValueError):
+                return False
+
+        if ready():
+            return True
+        if not zonos.is_prepared():
+            log.warning("ZONOS is not installed — run: python -m heyvox.herald.zonos prepare")
+            return False
+        env = os.environ.copy()
+        idle = getattr(_tts_config(), "zonos_idle_timeout", None)
+        if idle is not None:
+            env.setdefault("ZONOS_IDLE_TIMEOUT", str(idle))
+        script = Path(__file__).parent / "daemon" / "zonos-daemon.py"
+        log.info("Starting ZONOS daemon...")
+        try:
+            # A second spawn exits on the daemon's own lock, so a race between
+            # two workers is harmless: both then wait for the same socket.
+            subprocess.Popen(
+                [sys.executable, str(script)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=open(HERALD_DEBUG_LOG, "a"),
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            log.warning("Failed to launch ZONOS daemon: %s", exc)
+            return False
+        deadline = time.time() + 45.0
+        while time.time() < deadline:
+            if os.path.exists(ZONOS_DAEMON_SOCK) and ready():
+                log.info("ZONOS daemon started successfully")
+                return True
+            time.sleep(0.1)
+        log.warning("ZONOS daemon failed to start (no answer within 45 s)")
+        return False
+
     def _qwen_request(self, request: dict, timeout: float = 60.0) -> dict:
         """Send JSON request to Qwen3 daemon and return parsed response."""
+        return self._daemon_request(QWEN_DAEMON_SOCK, request, timeout)
+
+    @staticmethod
+    def _daemon_request(sock_path: str, request: dict, timeout: float) -> dict:
+        """Send one JSON request to a TTS daemon socket and parse the answer."""
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         try:
-            sock.connect(QWEN_DAEMON_SOCK)
+            sock.connect(sock_path)
             sock.sendall(json.dumps(request).encode("utf-8"))
             raw = b""
             while True:
