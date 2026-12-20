@@ -155,6 +155,13 @@ def _check_deps(lines: list[str], cfg, is_arm: bool) -> None:
         else:
             lines.append(_line(_FAIL, "Parakeet model NOT found",
                                "set stt.local.parakeet_dir (sherpa-onnx asr-models release)"))
+    elif engine == "cohere":
+        from heyvox.audio import cohere
+        if cohere.is_prepared():
+            lines.append(_line(_OK, f"Cohere Transcribe installed ({cohere.root()})"))
+        else:
+            lines.append(_line(_FAIL, "Cohere Transcribe NOT installed, mlx_model is used",
+                               "python -m heyvox.audio.cohere prepare"))
     try:
         import mlx_audio  # noqa: F401
         lines.append(_line(_OK, "mlx-audio installed (TTS)"))

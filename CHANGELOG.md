@@ -8,6 +8,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- STT engine `cohere` (`stt.local.engine: cohere`): Cohere Transcribe 2 (2B,
+  8 bit, 14 languages) on the GPU, in its own process and virtualenv. Install
+  once with `python -m heyvox.audio.cohere prepare` (3 GB in the cache folder;
+  Apple Silicon, macOS 15+, `uv`). It uses about 2.6 GB of memory while loaded
+  and frees it after `stt.local.unload_secs` without dictation. The model takes
+  no glossary, so known names are corrected afterwards from the learned
+  vocabulary ("Steven" becomes "Stephen" if that is the pinned spelling). Text
+  invented on a signal without speech is discarded. `mlx_model` takes over when
+  the process fails, hangs or is not installed. The default engine is unchanged.
 - German TTS engine `zonos` (`tts.german_engine: zonos`): two female voices,
   `tts.zonos_voice: clara` (default) or `liesel`, on ZONOS3-Mini through
   Zyphra's MLX server. Install once with

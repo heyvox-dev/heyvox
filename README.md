@@ -209,7 +209,7 @@ silence_timeout_secs: 5.0
 stt:
   backend: local
   local:
-    engine: mlx             # mlx (Apple Silicon GPU) or sherpa (CPU)
+    engine: mlx             # mlx, parakeet, cohere (2.6 GB) or sherpa (CPU)
     mlx_model: mlx-community/whisper-small-mlx
 
 tts:
@@ -349,7 +349,7 @@ This pattern generalizes to any external MCP that returns images, SVGs, or diagr
 
 HeyVox processes everything locally by default:
 - Wake word detection: openwakeword (on-device)
-- Speech-to-text: MLX Whisper or sherpa-onnx (on-device)
+- Speech-to-text: MLX Whisper, sherpa-onnx or Cohere Transcribe (on-device)
 - Text-to-speech: Kokoro (on-device)
 - **No audio is sent to any server, ever** — under any configuration.
 

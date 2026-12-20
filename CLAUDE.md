@@ -32,7 +32,9 @@ heyvox/
 ├── audio/
 │   ├── mic.py           # Microphone management, device priority
 │   ├── wakeword.py      # openwakeword integration
-│   ├── stt.py           # STT engines (MLX Whisper, sherpa-onnx Whisper, Parakeet)
+│   ├── stt.py           # STT engines (MLX Whisper, sherpa-onnx Whisper, Parakeet, Cohere)
+│   ├── cohere.py        # Cohere Transcribe 2: install + model process (cohere_worker.py runs in its own venv)
+│   ├── name_fix.py      # Name correction after engines without a glossary
 │   ├── tts.py           # TTS worker (Kokoro)
 │   ├── cues.py          # Audio feedback (afplay)
 │   ├── echo.py          # Echo suppression
@@ -117,6 +119,7 @@ Chrome extension + native messaging host. 3-tier fallback:
 - **Dead mic recovery**: Health check every 15s, auto-restart audio session after 30s of silence.
 - **Memory watchdog**: Auto-restart at 1GB RSS, MLX Whisper lazy load/unload after idle timeout (`stt.local.unload_secs`, default 300s).
 - **Transcription timeout**: 30s max to prevent STT hangs blocking the pipeline.
+- **Cohere engine in its own process** (`stt.local.engine: cohere`, #100): needs mlx-audio >= 0.6.10 while the voices run on 0.4.x, so it has its own virtualenv. The worker is a child of the listener and talks over stdin/stdout (no socket, no lock file): it ends with the listener, a hung decode is killed, and ending it frees the GPU memory. `mlx_model` is used only when the worker fails, not when it hears no speech: Whisper answers noise with invented sentences.
 
 ## Development Guidelines
 
@@ -144,7 +147,7 @@ HeyVox is a **generic voice layer** that works with ANY app. Conductor is just o
 
 ## Pending
 - [ ] Pause/resume recording (Escape pauses, second press resumes) — cancel works, pause/resume state machine not built
-- [ ] Evaluate Cohere Transcribe as alternative STT (v2)
+- [ ] Decide whether `cohere` becomes the live STT engine (built in #100, default is still `mlx`)
 - [ ] TTS server on Mac Mini (v2) — no remote TTS code yet
 - [ ] Evaluate ripping out the Bluetooth mic-selection machinery entirely (A2DP→HFP wait/trigger, BT gain-boost, BT cooldown tiers in device_manager.py/mic.py/bt.py) now that a single pinned USB/wired default + built-in fallback is the model (2026-07-16) — currently left in place (dormant, not on the selection path) rather than deleted; revisit once the simplified model has run for a while. Reconsidered 2026-07-28 after DEF-243 (transport-blind BT pop-suppression mute) surfaced in this same code — still deferred; wants a dedicated session, not a reactive tack-on to a bug fix.
 - [ ] Diagnose the G435 CoreAudio-level fault seen 2026-07-28 during DEF-243 (`AudioUnit Invalid Property Value -10851`, `Stream closed -9988` on every manual pin attempt) — self-resolved without a fix, root cause unknown, confirmed NOT the known stale-PortAudio-handle bug (DEF-153). Revisit if it recurs.

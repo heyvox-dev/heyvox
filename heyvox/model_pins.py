@@ -38,6 +38,8 @@ MODEL_REVISIONS: dict[str, str] = {
     "kikiri-tts/kikiri-german-victoria": "ce81e200ff9203e1a3b042cd678c48e3ffb85cef",
     # German ZONOS3 voices (Apache-2.0), fetched by heyvox.herald.zonos.
     "Zyphra/ZONOS3-Mini": "8843977b1f3340c2bd8d7082692809ad5189e33c",
+    # Cohere Transcribe 2 (Apache-2.0), fetched by heyvox.audio.cohere.
+    "mlx-community/cohere-transcribe-2.0-8bit": "062c60e1cbad7fdb2591235b569fb8ba6b709f8b",
 }
 
 # The Kokoro repo the runtime actually loads — NOT hexgrad/Kokoro-82M, which the
