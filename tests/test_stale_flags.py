@@ -10,7 +10,7 @@ Covers bug-audit patterns:
 import os
 import unittest
 
-from heyvox import constants
+import pytest
 
 from heyvox.constants import (
     RECORDING_FLAG,
@@ -29,6 +29,17 @@ STARTUP_CLEANUP_FLAGS = [
     CLAUDE_TTS_MUTE_FLAG,
     VERBOSITY_FILE,
 ]
+
+
+@pytest.fixture(autouse=True)
+def flags_in_tmp(tmp_path, monkeypatch):
+    """DEF-293: these tests create and delete the flags, so never the live ones."""
+    names = ("RECORDING_FLAG", "TTS_PLAYING_FLAG", "CLAUDE_TTS_MUTE_FLAG",
+             "HERALD_MUTE_FLAG", "VERBOSITY_FILE", "ACTIVE_MIC_FILE")
+    moved = {globals()[n]: str(tmp_path / n.lower()) for n in names}
+    for n in names:
+        monkeypatch.setitem(globals(), n, moved[globals()[n]])
+    monkeypatch.setitem(globals(), "STARTUP_CLEANUP_FLAGS", [moved[f] for f in STARTUP_CLEANUP_FLAGS])
 
 
 class TestStaleFlagCleanup(unittest.TestCase):
@@ -61,7 +72,7 @@ class TestStaleFlagCleanup(unittest.TestCase):
 
     def test_verbosity_file_removed(self):
         """Verbosity file should be removable for clean default."""
-        flag = constants.VERBOSITY_FILE  # isolated per test (DEF-293)
+        flag = VERBOSITY_FILE
         with open(flag, "w") as f:
             f.write("skip")
         assert os.path.exists(flag)
