@@ -121,7 +121,7 @@ def _herald(cmd: str, *args: str, input_text: str | None = None) -> subprocess.C
         return subprocess.CompletedProcess(argv, 1, "", str(e))
 
 
-def _herald_speak(text: str) -> None:
+def _herald_speak(text: str) -> subprocess.Popen | None:
     """Hand text to a detached `herald speak` process and return at once.
 
     Generating takes as long as it takes: a cold voice model alone needs up to
@@ -138,9 +138,10 @@ def _herald_speak(text: str) -> None:
         proc.stdin.close()
     except OSError as e:
         log.warning(f"Herald command 'speak' failed: {e}")
-        return
+        return None
     # Reap the child in long-lived callers (MCP server, listener).
     threading.Thread(target=proc.wait, daemon=True).start()
+    return proc
 
 
 # ---------------------------------------------------------------------------
@@ -208,14 +209,15 @@ def speak(
     voice: str | None = None,
     speed: float | None = None,
     verbosity: str | None = None,
-) -> None:
+) -> subprocess.Popen | None:
     """Send text to Herald for TTS playback.
 
     Applies verbosity filtering before sending.
-    No-ops if muted.
+    No-ops if muted. Returns the generating process for callers that want to
+    wait for it, None if nothing is spoken.
     """
     if is_muted():
-        return
+        return None
 
     # Resolve verbosity: per-call > file-level > session-level
     if verbosity:
@@ -224,7 +226,7 @@ def speak(
         v = Verbosity(get_verbosity())
     filtered = apply_verbosity(text, v)
     if filtered is None:
-        return
+        return None
 
     # Register with echo suppression buffer before speaking so filter_tts_echo()
     # has something to match against when the mic picks up speaker output.
@@ -234,7 +236,7 @@ def speak(
     except Exception:
         pass  # Echo module not loaded or not initialised — skip silently
 
-    _herald_speak(filtered)
+    return _herald_speak(filtered)
 
 
 def set_recording(active: bool) -> None:

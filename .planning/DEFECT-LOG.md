@@ -1256,7 +1256,7 @@
 - **Severity**: S2
 - **Symptom**: the first `voice_speak` after switching to the ZONOS voice answered "queued", but nothing was spoken. The daemon started, no part was generated.
 - **Root cause**: `audio.tts.speak` ran `herald speak` through `_herald()` with a 5 s limit and killed it at the limit. Loading ZONOS takes 5-20 s; a cold Kokoro (3-4 s) was just below the limit. The hook path is detached and was not affected.
-- **Fix**: `speak` starts `herald speak` detached and does not wait for it; the short limit stays for control commands.
+- **Fix**: `speak` starts `herald speak` detached and does not wait for it; the short limit stays for control commands. `heyvox speak` waits for the process itself, so it still returns only after playback (follow-up PR).
 - **Found by**: live test after the rollout of #99.
 - **Would have caught earlier**: testing all speech entry points (hook, MCP, CLI) with a cold daemon before the rollout, not only the worker.
 
