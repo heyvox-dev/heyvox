@@ -10,6 +10,8 @@ Covers bug-audit patterns:
 import os
 import unittest
 
+from heyvox import constants
+
 from heyvox.constants import (
     RECORDING_FLAG,
     TTS_PLAYING_FLAG,
@@ -59,7 +61,7 @@ class TestStaleFlagCleanup(unittest.TestCase):
 
     def test_verbosity_file_removed(self):
         """Verbosity file should be removable for clean default."""
-        flag = VERBOSITY_FILE
+        flag = constants.VERBOSITY_FILE  # isolated per test (DEF-293)
         with open(flag, "w") as f:
             f.write("skip")
         assert os.path.exists(flag)
