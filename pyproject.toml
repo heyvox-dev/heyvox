@@ -118,6 +118,8 @@ heyvox = [
     "herald/daemon/*.py",
     # German TTS pronunciation lexicon
     "herald/*.yaml",
+    # Encoded reference recordings for the ZONOS voices
+    "herald/voices/*.npy",
     "herald/hooks/*.sh",
     # HUD — menu bar brand icons
     "hud/assets/*.png",

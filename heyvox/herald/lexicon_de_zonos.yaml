@@ -1,0 +1,17 @@
+# Pronunciation lexicon for the ZONOS3 German voices (shipped defaults).
+#
+# Separate from lexicon_de.yaml: ZONOS reads most English loanwords correctly
+# as written, so only words it gets wrong belong here. The respellings written
+# for kikiri ("Hedsett") would make it worse.
+#
+# Measured with a phoneme recogniser, 12 to 24 clips per spelling. "gemergt"
+# as written came out as "gemerkt" in every clip; "ge-merged" never did and
+# was right in 19 of 24. IPA input was tested and is less reliable here.
+#
+# Override or extend in <config dir>/tts-lexicon-de-zonos.yaml, same format; a
+# user value of "" removes a shipped entry.
+
+gemergt: ge-merged
+gemerged: ge-merged
+Worktree: Work-Tree
+Daemon: Diemen

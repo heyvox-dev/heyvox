@@ -232,6 +232,10 @@ KOKORO_DAEMON_PID = f"{_TMP}/kokoro-daemon.pid"
 QWEN_DAEMON_SOCK = f"{_TMP}/qwen-daemon.sock"
 QWEN_DAEMON_PID = f"{_TMP}/qwen-daemon.pid"
 
+# ZONOS3 daemon IPC — German voices via Zyphra's MLX server. Lazy-started.
+ZONOS_DAEMON_SOCK = f"{_TMP}/zonos-daemon.sock"
+ZONOS_DAEMON_PID = f"{_TMP}/zonos-daemon.pid"
+
 # ---------------------------------------------------------------------------
 # Core process files (IPC-01)
 # ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ the converter is tested on a synthetic state dict.
 
 import importlib.util
 import os
+import threading
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -311,7 +313,13 @@ class TestDaemonStartWait:
         monkeypatch.setattr(worker, "_find_kokoro_python", lambda: "/usr/bin/true")
         monkeypatch.setattr("heyvox.herald.worker.subprocess.Popen", lambda *a, **k: None)
         monkeypatch.setattr("heyvox.herald.worker.os.path.exists", lambda p: False)
-        monkeypatch.setattr("heyvox.herald.worker.time.sleep", lambda s: sleeps.append(s))
+        # This replaces time.sleep for the whole process: count only our own
+        # calls, threads left over from other tests sleep for real (DEF-289).
+        me, real_sleep = threading.get_ident(), time.sleep
+        monkeypatch.setattr(
+            "heyvox.herald.worker.time.sleep",
+            lambda s: sleeps.append(s) if threading.get_ident() == me else real_sleep(s),
+        )
         assert worker._ensure_kokoro_daemon() is False
         return len(sleeps)
 

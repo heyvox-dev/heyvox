@@ -243,7 +243,13 @@ class TTSConfig(BaseModel):
     #   "qwen"   — Qwen3-TTS daemon (separate process, ~650 MB, slower)
     #   "kikiri" — Kokoro with kikiri German weights (Apache-2.0), runs inside
     #              the Kokoro daemon on Metal; one speaker per model
+    #   "zonos"  — ZONOS3-Mini female voices (Apache-2.0) in Zyphra's own MLX
+    #              server; install once: python -m heyvox.herald.zonos prepare
     german_engine: str = "qwen"
+    # ZONOS voice: "clara" (synthetic, shipped) | "liesel" (Zyphra preset)
+    zonos_voice: str = "clara"
+    # Idle seconds before the ZONOS server exits and frees its memory.
+    zonos_idle_timeout: int = 600
     # kikiri speaker model: "martin" | "victoria"
     kikiri_voice: str = "martin"
     # Playback speed for kikiri (English Kokoro voices run at 1.2, which
@@ -324,9 +330,17 @@ class TTSConfig(BaseModel):
     @field_validator("german_engine")
     @classmethod
     def validate_german_engine(cls, v: str) -> str:
-        valid = {"qwen", "kikiri"}
+        valid = {"qwen", "kikiri", "zonos"}
         if v not in valid:
             raise ValueError(f"german_engine must be one of {valid}, got '{v}'")
+        return v
+
+    @field_validator("zonos_voice")
+    @classmethod
+    def validate_zonos_voice(cls, v: str) -> str:
+        valid = {"clara", "liesel"}
+        if v not in valid:
+            raise ValueError(f"zonos_voice must be one of {valid}, got '{v}'")
         return v
 
     @field_validator("kikiri_voice")
