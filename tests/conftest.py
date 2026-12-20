@@ -1,6 +1,7 @@
 """Shared fixtures for heyvox tests."""
 
 import os
+import sys
 import subprocess
 import pytest
 
@@ -121,6 +122,21 @@ def isolate_flags(tmp_path, monkeypatch):
         "cmd_file": cmd_file,
         "hud_sock": hud_sock,
     }
+
+
+@pytest.fixture(autouse=True)
+def isolate_user_settings(tmp_path, monkeypatch):
+    """DEF-293: the suite must not change the user's settings. set_verbosity()
+    and set_tts_style() write state files and persist into config.yaml."""
+    import heyvox.audio.tts
+
+    monkeypatch.setattr("heyvox.config.CONFIG_FILE", tmp_path / "no-user-config" / "config.yaml")
+    monkeypatch.setattr("heyvox.constants.VERBOSITY_FILE", str(tmp_path / "heyvox-verbosity"))
+    monkeypatch.setattr("heyvox.constants.TTS_STYLE_FILE", str(tmp_path / "heyvox-tts-style"))
+    monkeypatch.setattr(heyvox.audio.tts, "_STYLE_FILE", str(tmp_path / "heyvox-tts-style"))
+    # main.py imported the name at module level and deletes the file at startup.
+    if "heyvox.main" in sys.modules:
+        monkeypatch.setattr("heyvox.main.VERBOSITY_FILE", str(tmp_path / "heyvox-verbosity"))
 
 
 @pytest.fixture(autouse=True)

@@ -40,6 +40,8 @@ from heyvox.herald import german_text, zonos  # noqa: E402
 IDLE_TIMEOUT = int(os.environ.get("ZONOS_IDLE_TIMEOUT", "600"))
 START_TIMEOUT = 60.0
 REQUEST_TIMEOUT = 60.0
+# Longest pair of sentences sent as one request (the server stops at 60 s).
+MAX_PAIR_CHARS = 300
 
 last_activity = time.time()
 shutdown_event = threading.Event()
@@ -127,6 +129,58 @@ def split_sentences(text):
     return [p.strip() for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
 
 
+def group_sentences(sentences):
+    """First sentence alone (fast first sound), then pairs.
+
+    Every request is a new take with its own pitch and timbre, so fewer and
+    longer requests sound more like one speaker (similarity 0.78 vs 0.70).
+    """
+    groups = sentences[:1]
+    open_pair = False
+    for sentence in sentences[1:]:
+        if open_pair and len(groups[-1]) + len(sentence) < MAX_PAIR_CHARS:
+            groups[-1] += " " + sentence
+            open_pair = False
+        else:
+            groups.append(sentence)
+            open_pair = True
+    return groups
+
+
+def speed_up(samples, rate, factor):
+    """Shorten speech by ``factor`` at the same pitch (WSOLA).
+
+    Not done with the model's own speaking_rate: that cuts off sentence ends
+    (10 of 32 short sentences at the rate needed here; 0 of 32 this way).
+    """
+    frame = int(rate * 0.04) // 2 * 2
+    hop, search = frame // 2, int(rate * 0.01)
+    if factor == 1.0 or len(samples) < 4 * frame:
+        return samples
+    window = np.hanning(frame + 1)[:-1].astype(np.float32)
+    count = int(np.ceil(len(samples) / factor / hop)) + 1
+    padded = np.concatenate([np.zeros(search, np.float32), samples, np.zeros(2 * frame + 2 * search, np.float32)])
+    out = np.zeros(count * hop + frame, np.float32)
+    weight = np.zeros_like(out)
+    last = len(padded) - frame
+    previous = None
+    for i in range(count):
+        ideal = min(int(i * hop * factor) + search, last)
+        start = ideal
+        if previous is not None and previous + hop <= last:
+            # Continue where the last frame would naturally have gone on.
+            target = padded[previous + hop:previous + hop + frame]
+            low = max(0, ideal - search)
+            region = padded[low:min(len(padded), ideal + search + frame)]
+            score = np.correlate(region, target, "valid")
+            energy = np.convolve(region ** 2, np.ones(frame, np.float32), "valid")
+            start = low + int(np.argmax(score / np.sqrt(np.maximum(energy, 0) + 1e-6)))
+        out[i * hop:i * hop + frame] += padded[start:start + frame] * window
+        weight[i * hop:i * hop + frame] += window
+        previous = start
+    return (out / np.maximum(weight, 1e-3))[:int(len(samples) / factor)]
+
+
 def write_wav(path, samples, sample_rate):
     """Write atomically: the worker enqueues a part as soon as the file exists."""
     tmp = f"{path}.tmp"
@@ -138,19 +192,20 @@ def write_wav(path, samples, sample_rate):
     os.replace(tmp, path)
 
 
-def generate_tts(server, text, voice, output_path):
+def generate_tts(server, text, voice, output_path, speed=1.0):
     t0 = time.time()
     if not server.alive():
         log("server is gone, restarting it")
         server.start()
     # Expand abbreviations first: "z. B." must not end a sentence.
-    parts = split_sentences(german_text.prepare_zonos(text))
+    parts = group_sentences(split_sentences(german_text.prepare_zonos(text)))
     if not parts:
         return {"ok": False, "error": "empty text"}
     base = output_path.removesuffix(".wav")
     audio_len = 0.0
     for i, sentence in enumerate(parts, start=1):
         samples, rate = server.synthesize(sentence, voice)
+        samples = speed_up(samples, rate, speed)
         path = output_path if i == 1 else f"{base}.part{i}.wav"
         write_wav(path, normalize_samples_float32(samples), rate)
         audio_len += len(samples) / rate
@@ -186,6 +241,7 @@ def handle_client(conn, server):
             response = generate_tts(
                 server, request.get("text", ""),
                 voice if voice in zonos.VOICES else zonos.DEFAULT_VOICE, request["output"],
+                float(request.get("speed", 1.0)),
             )
     except Exception as exc:
         log(f"request failed: {exc}")

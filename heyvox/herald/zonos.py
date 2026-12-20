@@ -20,6 +20,9 @@ Two non-obvious details:
 2. "clara" is a synthetic voice (designed with Qwen3-TTS VoiceDesign, no real
    person) and ships with HeyVox. "liesel" is Zyphra's preset; its provenance
    is not documented, so it is read from the checkout and not redistributed.
+3. A reference must hold ONE voice. The first "clara" was glued from sentences
+   Qwen had generated separately, in effect four speakers, and every sentence
+   came out as a different one (DEF-292). The current one is a single 19 s take.
 """
 
 from __future__ import annotations

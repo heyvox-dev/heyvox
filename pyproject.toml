@@ -77,6 +77,8 @@ tts = [
     # mlx-audio is a hard runtime import in herald/daemon/{kokoro,qwen}-daemon.py;
     # without it `pip install heyvox[tts]` yields a broken TTS daemon.
     "mlx-audio>=0.4.0,<1.0",
+    # Spells out numbers for the German ZONOS voices (herald/german_text.py).
+    "num2words>=0.5.13,<1.0",
 ]
 aec = [
     "livekit>=1.0.0,<2.0",
@@ -97,6 +99,7 @@ dev = [
     # commit, mid-release. Bump deliberately, running the new version
     # locally first.
     "ruff==0.15.2",
+    "num2words>=0.5.13,<1.0",  # tests of the German number spelling
 ]
 
 [project.scripts]

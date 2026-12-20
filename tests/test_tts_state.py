@@ -13,12 +13,9 @@ import threading
 import unittest
 from unittest.mock import patch, MagicMock
 
+from heyvox import constants
 from heyvox.audio import tts
-from heyvox.constants import (
-    HERALD_MUTE_FLAG,
-    VERBOSITY_FILE,
-    TTS_STYLE_FILE,
-)
+from heyvox.constants import HERALD_MUTE_FLAG
 
 
 class TestSystemMuteDetection(unittest.TestCase):
@@ -161,7 +158,7 @@ class TestVerbosityFileSync(unittest.TestCase):
         self._cleanup()
 
     def _cleanup(self):
-        for f in [VERBOSITY_FILE, HERALD_MUTE_FLAG]:
+        for f in [constants.VERBOSITY_FILE, HERALD_MUTE_FLAG]:
             try:
                 os.remove(f)
             except FileNotFoundError:
@@ -170,16 +167,16 @@ class TestVerbosityFileSync(unittest.TestCase):
     def test_set_full_removes_file(self):
         """'full' = default, so file should not exist."""
         # Create the file first
-        with open(VERBOSITY_FILE, "w") as f:
+        with open(constants.VERBOSITY_FILE, "w") as f:
             f.write("short")
         tts.set_verbosity("full")
-        assert not os.path.exists(VERBOSITY_FILE)
+        assert not os.path.exists(constants.VERBOSITY_FILE)
         assert tts.get_verbosity() == "full"
 
     def test_set_short_writes_file(self):
         tts.set_verbosity("short")
-        assert os.path.exists(VERBOSITY_FILE)
-        with open(VERBOSITY_FILE) as f:
+        assert os.path.exists(constants.VERBOSITY_FILE)
+        with open(constants.VERBOSITY_FILE) as f:
             assert f.read().strip() == "short"
         assert tts.get_verbosity() == "short"
 
@@ -200,13 +197,13 @@ class TestVerbosityFileSync(unittest.TestCase):
     def test_get_verbosity_reads_file(self):
         """get_verbosity() should read from file, not just in-memory."""
         # Simulate another process writing the file
-        with open(VERBOSITY_FILE, "w") as f:
+        with open(constants.VERBOSITY_FILE, "w") as f:
             f.write("short")
         assert tts.get_verbosity() == "short"
 
     def test_get_verbosity_invalid_file_falls_back(self):
         """Invalid file content should fall back to in-memory value."""
-        with open(VERBOSITY_FILE, "w") as f:
+        with open(constants.VERBOSITY_FILE, "w") as f:
             f.write("bogus")
         tts._verbosity = tts.Verbosity.FULL
         assert tts.get_verbosity() == "full"
@@ -225,23 +222,23 @@ class TestTtsStyleFileSync(unittest.TestCase):
 
     def _cleanup(self):
         try:
-            os.remove(TTS_STYLE_FILE)
+            os.remove(constants.TTS_STYLE_FILE)
         except FileNotFoundError:
             pass
 
     @patch("heyvox.audio.tts.update_config", create=True)
     def test_set_style_writes_file(self, _):
         tts.set_tts_style("concise")
-        with open(TTS_STYLE_FILE) as f:
+        with open(constants.TTS_STYLE_FILE) as f:
             assert f.read().strip() == "concise"
 
     @patch("heyvox.audio.tts.update_config", create=True)
     def test_set_default_style_removes_file(self, _):
         """'detailed' = default, so file should be removed."""
-        with open(TTS_STYLE_FILE, "w") as f:
+        with open(constants.TTS_STYLE_FILE, "w") as f:
             f.write("concise")
         tts.set_tts_style("detailed")
-        assert not os.path.exists(TTS_STYLE_FILE)
+        assert not os.path.exists(constants.TTS_STYLE_FILE)
 
     def test_set_invalid_style_ignored(self):
         tts.set_tts_style("nonexistent_style")
@@ -249,18 +246,18 @@ class TestTtsStyleFileSync(unittest.TestCase):
 
     def test_get_style_reads_file(self):
         """get_tts_style() should read from file for cross-process consistency."""
-        with open(TTS_STYLE_FILE, "w") as f:
+        with open(constants.TTS_STYLE_FILE, "w") as f:
             f.write("technical")
         assert tts.get_tts_style() == "technical"
 
     def test_get_style_invalid_file_falls_back(self):
-        with open(TTS_STYLE_FILE, "w") as f:
+        with open(constants.TTS_STYLE_FILE, "w") as f:
             f.write("invalid")
         tts._style = "casual"
         assert tts.get_tts_style() == "casual"
 
     def test_get_style_prompt_matches_style(self):
-        with open(TTS_STYLE_FILE, "w") as f:
+        with open(constants.TTS_STYLE_FILE, "w") as f:
             f.write("technical")
         prompt = tts.get_tts_style_prompt()
         assert "function names" in prompt.lower() or "file paths" in prompt.lower()
@@ -306,7 +303,7 @@ class TestTtsThreadSafety(unittest.TestCase):
         tts._muted = False
         tts._verbosity = tts.Verbosity.FULL
         tts._style = "detailed"
-        for f in [VERBOSITY_FILE, TTS_STYLE_FILE,
+        for f in [constants.VERBOSITY_FILE, constants.TTS_STYLE_FILE,
                   HERALD_MUTE_FLAG]:
             try:
                 os.remove(f)

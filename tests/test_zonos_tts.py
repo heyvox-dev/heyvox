@@ -117,6 +117,43 @@ class TestWorker:
         piper.assert_called_once()
 
 
+class TestNumbers:
+    @pytest.mark.parametrize("text, spoken", [
+        ("alle 42 Tests", "alle zweiundvierzig Tests"),
+        ("um 18:30 Uhr", "um achtzehn Uhr dreißig"),
+        ("PR #102 und DEF-290", "PR einhundertzwei und DEF zweihundertneunzig"),
+        ("Version 1.2.1 läuft", "Version eins Punkt zwei Punkt eins läuft"),
+        ("am 3. Dezember", "am dritten Dezember"),
+        ("am 20.12. fertig", "am zwanzigsten zwölften fertig"),
+        ("0,25 s", "null Komma zwei fünf Sekunden"),
+        ("10-12 Minuten", "zehn bis zwölf Minuten"),
+        ("1.625 Zeilen", "eintausendsechshundertfünfundzwanzig Zeilen"),
+        ("-5 Grad", "minus fünf Grad"),
+        ("Es waren 7.", "Es waren sieben."),
+        ("1 Datei, Modell q4", "1 Datei, Modell q4"),
+    ])
+    def test_numbers_are_written_as_words(self, text, spoken):
+        assert german_text.prepare_zonos(text) == spoken
+
+
+class TestOneVoice:
+    def test_first_sentence_alone_then_pairs(self, daemon):
+        assert daemon.group_sentences(["a.", "b.", "c.", "d.", "e.", "f."]) == ["a.", "b. c.", "d. e.", "f."]
+        assert daemon.group_sentences([]) == []
+        long = "x" * 200
+        assert daemon.group_sentences(["a.", long, long]) == ["a.", long, long]
+
+    def test_speed_up_shortens_and_keeps_pitch_and_level(self, daemon):
+        rate = 44100
+        tone = (0.3 * np.sin(2 * np.pi * 200 * np.arange(2 * rate) / rate)).astype(np.float32)
+        out = daemon.speed_up(tone, rate, 1.15)
+        assert len(out) == int(len(tone) / 1.15)
+        peak = np.argmax(np.abs(np.fft.rfft(out))) * rate / len(out)
+        assert abs(peak - 200) < 2
+        assert abs(np.std(out) - np.std(tone)) < 0.02
+        assert daemon.speed_up(tone, rate, 1.0) is tone
+
+
 class TestDaemon:
     def _server(self, daemon):
         seen = []

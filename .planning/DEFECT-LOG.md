@@ -1272,6 +1272,29 @@
 - **Found by**: user report with screenshot.
 - **Would have caught earlier**: a test that the environment of a shared daemon holds nothing from the session that started it. `tests/test_def291_daemon_env.py` checks this for every spawn site.
 
+## DEF-292 — German voice "clara" sounded like a different person in every sentence (FIXED 2026-12-20)
+
+- **Date**: 2026-12-20
+- **Category**: integration
+- **Severity**: S2
+- **Symptom**: with `zonos_voice: clara` the voice changed from sentence to sentence, and "42" was spoken as "zwei und vierzig". The log showed `voice=clara` throughout.
+- **Root cause**: the shipped reference was glued from sentences Qwen VoiceDesign had generated separately, in effect four speakers (embedding similarity 0.1-0.4 between them, about 0.7 within one voice). ZONOS picked up a different one per request. Digits went to the model as digits.
+- **Fix**: new reference from a single 19 s take; first sentence alone, then pairs per request; numbers written as words (`german_text.spell_numbers`); finished audio 15 % faster at the same pitch (`tts.zonos_speed`). Similarity between parts 0.77 (was 0.65), pitch spread 1.8 semitones (was 4.1), 0 of 32 short sentences misread.
+- **Not used**: the model's own `speaking_rate` condition cuts off sentence ends (10 of 32 at the needed rate).
+- **Found by**: user report.
+- **Would have caught earlier**: a speaker-similarity check across the segments of a reference before shipping it, and a listening test with more than one request per voice.
+
+## DEF-293 — Running the test suite changed the user's live TTS settings (FIXED 2026-12-20)
+
+- **Date**: 2026-12-20
+- **Category**: state-pollution
+- **Severity**: S2
+- **Symptom**: after a test run `tts.style` in the real config.yaml was `technical`, and the live verbosity and style state files were gone, so a muted voice would have started speaking again. With the voice muted, three tests failed.
+- **Root cause**: `set_verbosity()` and `set_tts_style()` persist through `update_config()`. The tests redirected some state files but never `CONFIG_FILE`.
+- **Fix**: autouse fixture `isolate_user_settings` in `tests/conftest.py` redirects `CONFIG_FILE`, `VERBOSITY_FILE` and the style file for every test.
+- **Found by**: checking why three tests failed only on the maintainer's machine.
+- **Would have caught earlier**: comparing the real config's modification time before and after a full run. Same class as DEF-240 and issue #91.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.

@@ -25,7 +25,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first sound, below 1.1 s after that), uses about 2.3 GB of memory and ends
   after `tts.zonos_idle_timeout` seconds (default 600). English dev terms are
   respelled by `lexicon_de_zonos.yaml` plus the user file
-  `tts-lexicon-de-zonos.yaml`.
+  `tts-lexicon-de-zonos.yaml`. Numbers are written out as words, and the
+  finished audio plays 15 % faster at the same pitch (`tts.zonos_speed`,
+  default 1.15).
 - STT engine `parakeet` (`stt.local.engine: parakeet`): NVIDIA Parakeet TDT
   0.6B v3 via sherpa-onnx, CPU int8, multilingual. On real German dictations
   it decoded 3–15 s clips in 0.1–0.4 s versus 0.8–0.9 s for MLX
