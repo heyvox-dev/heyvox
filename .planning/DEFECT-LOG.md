@@ -1249,6 +1249,17 @@
 - **Found by**: full suite run for PR #99; noted before in issue #77.
 - **Would have caught earlier**: not patching module attributes of the standard library in place; injecting the sleep function instead.
 
+## DEF-290 — voice_speak lost the message while the voice model was loading (FIXED 2026-12-20)
+
+- **Date**: 2026-12-20
+- **Category**: timing
+- **Severity**: S2
+- **Symptom**: the first `voice_speak` after switching to the ZONOS voice answered "queued", but nothing was spoken. The daemon started, no part was generated.
+- **Root cause**: `audio.tts.speak` ran `herald speak` through `_herald()` with a 5 s limit and killed it at the limit. Loading ZONOS takes 5-20 s; a cold Kokoro (3-4 s) was just below the limit. The hook path is detached and was not affected.
+- **Fix**: `speak` starts `herald speak` detached and does not wait for it; the short limit stays for control commands.
+- **Found by**: live test after the rollout of #99.
+- **Would have caught earlier**: testing all speech entry points (hook, MCP, CLI) with a cold daemon before the rollout, not only the worker.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
