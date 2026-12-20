@@ -43,6 +43,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `voice_speak` and `heyvox speak` no longer lose the message when the voice
+  model has to load first (DEF-290).
 - Long spoken announcements play to the end again. The Herald queue limit
   counted sentence parts instead of messages, so any announcement over ten
   sentences was cut after the first one; it now counts messages and never

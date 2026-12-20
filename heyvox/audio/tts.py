@@ -121,6 +121,28 @@ def _herald(cmd: str, *args: str, input_text: str | None = None) -> subprocess.C
         return subprocess.CompletedProcess(argv, 1, "", str(e))
 
 
+def _herald_speak(text: str) -> None:
+    """Hand text to a detached `herald speak` process and return at once.
+
+    Generating takes as long as it takes: a cold voice model alone needs up to
+    20 s. With the time limit of _herald() the process was killed while the
+    model was still loading, and the message was lost without a word (DEF-290).
+    """
+    argv = [*HERALD_CMD, "speak"]
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            text=True, start_new_session=True,
+        )
+        proc.stdin.write(text)
+        proc.stdin.close()
+    except OSError as e:
+        log.warning(f"Herald command 'speak' failed: {e}")
+        return
+    # Reap the child in long-lived callers (MCP server, listener).
+    threading.Thread(target=proc.wait, daemon=True).start()
+
+
 # ---------------------------------------------------------------------------
 # Public API (delegates to Herald)
 # ---------------------------------------------------------------------------
@@ -212,7 +234,7 @@ def speak(
     except Exception:
         pass  # Echo module not loaded or not initialised — skip silently
 
-    _herald("speak", input_text=filtered)
+    _herald_speak(filtered)
 
 
 def set_recording(active: bool) -> None:
