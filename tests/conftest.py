@@ -89,6 +89,11 @@ def isolate_flags(tmp_path, monkeypatch):
     # instance's files.
     monkeypatch.setattr("heyvox.constants.ACTIVE_MIC_FILE", str(tmp_path / "heyvox-active-mic"))
     monkeypatch.setattr("heyvox.constants.HUD_BANNERS_FILE", str(tmp_path / "heyvox-hud-banners.json"))
+    # DEF-295/297: restart records and stack dumps of the live listener.
+    monkeypatch.setattr("heyvox.constants.MIC_RESTART_GUARD_FILE", str(tmp_path / "mic-restart-guard.json"))
+    monkeypatch.setattr("heyvox.constants.DIAGNOSTICS_DIR", str(tmp_path / "diagnostics"))
+    if "heyvox.main" in sys.modules:
+        monkeypatch.setattr("heyvox.main.DIAGNOSTICS_DIR", str(tmp_path / "diagnostics"))
     monkeypatch.setattr("heyvox.audio.level._default_cache_dir", lambda: tmp_path / "cache")
 
     # Patch consumers that imported at module level

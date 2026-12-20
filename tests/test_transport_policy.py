@@ -237,6 +237,7 @@ def wedge_supervisor(monkeypatch):
     calls = []
     ctx = types.SimpleNamespace(shutdown=threading.Event())
     monkeypatch.setattr(main, "_WEDGE_CHECK_INTERVAL", 0.05)
+    monkeypatch.setattr(main, "_capture_wedge_stacks", lambda log: calls.append("stacks"))
     monkeypatch.setattr(main, "_release_singleton", lambda: calls.append("release"))
     monkeypatch.setattr(main.os, "execv", lambda *a: calls.append("execv"))
     before = set(threading.enumerate())
@@ -266,6 +267,8 @@ def test_wedge_supervisor_fires_on_stale_heartbeat(wedge_supervisor):
 
     assert "execv" in wedge_supervisor.calls
     assert "release" in wedge_supervisor.calls
+    # DEF-297: the evidence is gone once execv has replaced the process.
+    assert wedge_supervisor.calls.index("stacks") < wedge_supervisor.calls.index("execv")
 
 
 def test_wedge_supervisor_quiet_when_heartbeat_fresh(wedge_supervisor):

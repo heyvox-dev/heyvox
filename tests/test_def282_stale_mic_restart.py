@@ -1,6 +1,7 @@
 """DEF-282: a live USB mic whose probes keep failing in this process (zeros or
--9986 while System Settings shows audio) triggers the guarded self-restart; a
-menu pick of such a device restarts and re-pins instead of vanishing."""
+-9986 while System Settings shows audio) triggers the guarded self-restart, once
+a fresh process confirmed that it gets audio (test_def295_silent_mic.py); a menu
+pick of such a device restarts and re-pins instead of vanishing."""
 import threading
 import types
 
@@ -20,10 +21,25 @@ def _dm(monkeypatch, *, usb=True, live=True, bt=False):
     dm._hotplug_restart_request = None
     dm._hotplug_restart_allow_bt = False
     dm._hotplug_restart_reason = "hotplug"
+    dm.config = None
     dm._probe_failures = {}
     dm._last_scan_error = ("", 0.0)
     dm.logs = []
     dm._log = dm.logs.append
+    dm.checks = []
+
+    class LiveCheck:
+        """Stands in for the child process: the mic delivers audio there."""
+        done, status, level, detail = True, "level", 300, ""
+
+        def __init__(self, name, rate, chunk):
+            self.name = name
+            dm.checks.append(name)
+
+        def start(self):
+            return self
+
+    monkeypatch.setattr(dmod, "FreshProcessCheck", LiveCheck)
     monkeypatch.setattr(dmod, "is_usb_transport", lambda name: usb)
     monkeypatch.setattr(
         dmod, "get_live_input_device_names", lambda: {G435.lower()} if live else set()
@@ -39,8 +55,11 @@ def test_restart_requested_after_three_failed_probes(monkeypatch):
     dm = _dm(monkeypatch)
     dm._note_probe_failure(G435)
     dm._note_probe_failure(G435)
+    dm._poll_fresh_check()
+    assert dm.checks == []
     assert dm.pop_hotplug_restart_request() is None
     dm._note_probe_failure(G435)
+    dm._poll_fresh_check()
     assert dm.pop_hotplug_restart_request() == G435
     assert dm.hotplug_restart_reason == "stale"
     assert dm.hotplug_restart_allow_bt is False
@@ -51,6 +70,8 @@ def test_no_restart_for_non_usb_dead_or_bluetooth(monkeypatch, kw):
     dm = _dm(monkeypatch, **kw)
     for _ in range(5):
         dm._note_probe_failure(G435)
+        dm._poll_fresh_check()
+    assert dm.checks == []
     assert dm.pop_hotplug_restart_request() is None
 
 
@@ -152,6 +173,14 @@ def test_stale_pin_restart_repins(env):
     _restart("stale-pin", cooldown=300.0)
     assert len(env.execs) == 1
     assert env.req.read_text() == G435
+
+
+def test_stale_restart_is_recorded_for_the_restarted_process(env):
+    """DEF-295: the record is what stops the next one."""
+    from heyvox.audio import restart_guard
+    assert not restart_guard.blocked(G435)
+    _restart("stale")
+    assert restart_guard.blocked(G435)
 
 
 def test_stale_restart_bound_by_marker_cooldown(env):

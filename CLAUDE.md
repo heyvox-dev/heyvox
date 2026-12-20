@@ -31,6 +31,8 @@ heyvox/
 ├── history.py           # Transcript history (JSONL)
 ├── audio/
 │   ├── mic.py           # Microphone management, device priority
+│   ├── mic_check.py     # Does a mic deliver audio in a fresh process? (stale PortAudio vs. headset off)
+│   ├── restart_guard.py # One automatic restart per mic until something changes
 │   ├── wakeword.py      # openwakeword integration
 │   ├── stt.py           # STT engines (MLX Whisper, sherpa-onnx Whisper, Parakeet, Cohere)
 │   ├── cohere.py        # Cohere Transcribe 2: install + model process (cohere_worker.py runs in its own venv)
