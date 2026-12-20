@@ -1295,6 +1295,17 @@
 - **Found by**: checking why three tests failed only on the maintainer's machine.
 - **Would have caught earlier**: comparing the real config's modification time before and after a full run. Same class as DEF-240 and issue #91.
 
+## DEF-294 — CI test runs hung after the wedge supervisor test (FIXED 2026-12-20)
+
+- **Date**: 2026-12-20
+- **Category**: race
+- **Severity**: S3
+- **Symptom**: three "Lint & Test" runs on 2026-12-20 never finished (normal: 2 min). One ran into GitHub's 6 h default limit, two were cancelled by hand. All three logs stopped at `test_wedge_supervisor_quiet_when_heartbeat_fresh`, the test after `test_wedge_supervisor_fires_on_stale_heartbeat`.
+- **Root cause**: the test mocked `os.execv` but ended without waiting for the supervisor thread. A thread past its shutdown check called `os.execv` after monkeypatch had restored it and replaced the pytest process with `python -m heyvox.main`. Inferred from the position of the stop and the leftover Python processes, and reproduced locally with a delayed thread and a harmless executable (with the same delay the old test also leaked calls into the next test; the new one passes); not observed directly on the runner.
+- **Fix**: fixture `wedge_supervisor` joins the thread before monkeypatch undoes the mocks. `timeout-minutes: 10` on the CI job.
+- **Found by**: checking two runs that were still in progress long after the merge.
+- **Would have caught earlier**: a job time limit; the first hung run would have failed instead of staying open.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.

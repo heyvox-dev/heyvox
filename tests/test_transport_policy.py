@@ -223,68 +223,65 @@ def test_open_mic_stream_success_resets_storm():
 # DEF-210: wedge supervisor
 # ---------------------------------------------------------------------------
 
-def test_wedge_supervisor_fires_on_stale_heartbeat(monkeypatch):
+@pytest.fixture
+def wedge_supervisor(monkeypatch):
+    """Start the supervisor with its restart calls replaced; stop it afterwards.
+
+    DEF-294: the thread must be gone before monkeypatch restores os.execv.
+    A thread still between its shutdown check and execv would otherwise replace
+    the pytest process with a real HeyVox. Requesting monkeypatch here makes
+    this teardown run before its undo.
+    """
     import heyvox.main as main
 
     calls = []
-    monkeypatch.setattr(main, "_WEDGE_RESTART_SECS", 0.1)
+    ctx = types.SimpleNamespace(shutdown=threading.Event())
     monkeypatch.setattr(main, "_WEDGE_CHECK_INTERVAL", 0.05)
     monkeypatch.setattr(main, "_release_singleton", lambda: calls.append("release"))
     monkeypatch.setattr(main.os, "execv", lambda *a: calls.append("execv"))
+    before = set(threading.enumerate())
 
-    ctx = types.SimpleNamespace(shutdown=threading.Event())
-    heartbeat = {"ts": time.time() - 999.0}
-    main._start_wedge_supervisor(
-        heartbeat, ctx, log=lambda m: None, hud_send=lambda m: None
-    )
+    def start(heartbeat_age, restart_secs):
+        monkeypatch.setattr(main, "_WEDGE_RESTART_SECS", restart_secs)
+        main._start_wedge_supervisor(
+            {"ts": time.time() - heartbeat_age},
+            ctx,
+            log=lambda m: None,
+            hud_send=lambda m: None,
+        )
+
+    yield types.SimpleNamespace(start=start, calls=calls, shutdown=ctx.shutdown)
+
+    ctx.shutdown.set()
+    for thread in set(threading.enumerate()) - before:
+        if thread.name == "wedge-supervisor":
+            thread.join()
+
+
+def test_wedge_supervisor_fires_on_stale_heartbeat(wedge_supervisor):
+    wedge_supervisor.start(heartbeat_age=999.0, restart_secs=0.1)
     deadline = time.time() + 2.0
-    while "execv" not in calls and time.time() < deadline:
+    while "execv" not in wedge_supervisor.calls and time.time() < deadline:
         time.sleep(0.02)
-    ctx.shutdown.set()
 
-    assert "execv" in calls
-    assert "release" in calls
+    assert "execv" in wedge_supervisor.calls
+    assert "release" in wedge_supervisor.calls
 
 
-def test_wedge_supervisor_quiet_when_heartbeat_fresh(monkeypatch):
-    import heyvox.main as main
-
-    calls = []
-    monkeypatch.setattr(main, "_WEDGE_RESTART_SECS", 10.0)
-    monkeypatch.setattr(main, "_WEDGE_CHECK_INTERVAL", 0.05)
-    monkeypatch.setattr(main, "_release_singleton", lambda: calls.append("release"))
-    monkeypatch.setattr(main.os, "execv", lambda *a: calls.append("execv"))
-
-    ctx = types.SimpleNamespace(shutdown=threading.Event())
-    heartbeat = {"ts": time.time()}
-    main._start_wedge_supervisor(
-        heartbeat, ctx, log=lambda m: None, hud_send=lambda m: None
-    )
+def test_wedge_supervisor_quiet_when_heartbeat_fresh(wedge_supervisor):
+    wedge_supervisor.start(heartbeat_age=0.0, restart_secs=10.0)
     time.sleep(0.3)
-    ctx.shutdown.set()
 
-    assert calls == []
+    assert wedge_supervisor.calls == []
 
 
-def test_wedge_supervisor_exits_on_shutdown(monkeypatch):
+def test_wedge_supervisor_exits_on_shutdown(wedge_supervisor):
     """The supervisor must not fire once shutdown is set (clean exit path)."""
-    import heyvox.main as main
-
-    calls = []
-    monkeypatch.setattr(main, "_WEDGE_RESTART_SECS", 0.01)
-    monkeypatch.setattr(main, "_WEDGE_CHECK_INTERVAL", 0.05)
-    monkeypatch.setattr(main, "_release_singleton", lambda: calls.append("release"))
-    monkeypatch.setattr(main.os, "execv", lambda *a: calls.append("execv"))
-
-    ctx = types.SimpleNamespace(shutdown=threading.Event())
-    ctx.shutdown.set()  # already shutting down before the first check
-    heartbeat = {"ts": time.time() - 999.0}
-    main._start_wedge_supervisor(
-        heartbeat, ctx, log=lambda m: None, hud_send=lambda m: None
-    )
+    wedge_supervisor.shutdown.set()  # already shutting down before the first check
+    wedge_supervisor.start(heartbeat_age=999.0, restart_secs=0.01)
     time.sleep(0.2)
 
-    assert calls == []
+    assert wedge_supervisor.calls == []
 
 
 # ---------------------------------------------------------------------------
