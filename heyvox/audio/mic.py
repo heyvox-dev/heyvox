@@ -41,7 +41,8 @@ __all__ = [
     "start_pa_hotplug_watcher", "stop_pa_hotplug_watcher",
     "get_device_transport", "is_usb_transport", "probe_device_level",
     "record_pa_open_failure", "record_pa_open_success", "pa_storm_detected",
-    "MIN_AUDIO_LEVEL",
+    "MIN_AUDIO_LEVEL", "stuck_probes", "is_probe_stuck", "terminate_pa",
+    "run_bounded", "last_probe_level",
 ]
 
 
@@ -194,16 +195,33 @@ _device_failure_counts: dict[str, int] = {}
 # a 30min demotion to the built-in mic (DEF-208).
 _COOLDOWN_TIERS = [120, 300, 600, 1800]  # BT-era: 2min, 5min, 10min, 30min cap
 _COOLDOWN_TIERS_USB = [15, 30, 60]       # USB: gentle, capped at 60s
+# DEF-297: a USB probe that hangs or fails to open keeps backing off. One that
+# reads clean zeros stays at 60s: that is a headset switched off, and switching
+# it on should be noticed within a minute. Each failed round counts twice
+# (find_best_mic and _do_mic_switch), hence the pairs.
+_COOLDOWN_TIERS_USB_ERROR = [15, 30, 60, 60, 120, 120, 300, 300, 600]
+
+# Devices (lowercase) whose last probe hung or raised instead of reading audio.
+_probe_error_devices: set[str] = set()
+
+# Lowercase device name → peak level of its last probe (0 on error).
+_last_probe_levels: dict[str, int] = {}
 
 
 def _get_adaptive_cooldown(device_key: str) -> float:
     """Return the current cooldown duration for a device based on failure count.
 
     Tier table depends on the device's transport: USB gets short, capped
-    cooldowns; everything else keeps the BT-era escalation (DEF-208).
+    cooldowns; everything else keeps the BT-era escalation (DEF-208). A USB
+    device whose probes hang or fail to open backs off further (DEF-297).
     """
     count = _device_failure_counts.get(device_key, 0)
-    tiers = _COOLDOWN_TIERS_USB if is_usb_transport(device_key) else _COOLDOWN_TIERS
+    if not is_usb_transport(device_key):
+        tiers = _COOLDOWN_TIERS
+    elif device_key in _probe_error_devices:
+        tiers = _COOLDOWN_TIERS_USB_ERROR
+    else:
+        tiers = _COOLDOWN_TIERS_USB
     # count is 1-based (incremented before calling), so subtract 1 for 0-based tier index
     tier = min(max(0, count - 1), len(tiers) - 1)
     return tiers[tier]
@@ -488,6 +506,93 @@ def force_os_default_input(name_substr: str) -> bool:
 MIN_AUDIO_LEVEL = 10
 
 
+# ---------------------------------------------------------------------------
+# Stuck probes (DEF-296)
+# ---------------------------------------------------------------------------
+#
+# A probe thread that never returns sits inside PortAudio and keeps using its
+# stream. Closing that stream, or terminating the PyAudio instance it belongs
+# to (which closes all its streams), frees memory under the thread: SIGSEGV,
+# possibly hours later (DEF-272). So a stuck probe is left alone, its PyAudio
+# instance is never terminated, the device is not probed again, and main.py
+# re-execs the process once it is idle.
+
+PROBE_DEADLINE_SECS = 4.0
+
+_stuck_lock = threading.Lock()
+# (device name, thread, monotonic start of being stuck, PyAudio instance or None)
+_stuck_probes: list[tuple[str, threading.Thread, float, object]] = []
+
+
+def _register_stuck_probe(name: str, thread: threading.Thread, pa=None) -> None:
+    with _stuck_lock:
+        _stuck_probes.append((name, thread, time.monotonic(), pa))
+    _probe_error_devices.add(name.lower())
+    _last_probe_levels[name.lower()] = 0
+
+
+def _alive_stuck_probes() -> list[tuple[str, threading.Thread, float, object]]:
+    """Stuck probes whose thread still runs; forgets the ones that returned."""
+    with _stuck_lock:
+        _stuck_probes[:] = [p for p in _stuck_probes if p[1].is_alive()]
+        return list(_stuck_probes)
+
+
+def stuck_probes() -> list[tuple[str, float]]:
+    """``(device name, seconds since it was given up)`` per thread still stuck."""
+    now = time.monotonic()
+    return [(name, now - since) for name, _t, since, _pa in _alive_stuck_probes()]
+
+
+def is_probe_stuck(device_name: str) -> bool:
+    """True while a probe of this device is still blocked inside PortAudio."""
+    key = device_name.lower()
+    return any(name.lower() == key for name, *_ in _alive_stuck_probes())
+
+
+def terminate_pa(pa) -> None:
+    """``pa.terminate()``, unless a stuck probe still uses this instance.
+
+    Skipping it also keeps PortAudio's global init count above zero, so no
+    other instance's terminate can tear the library down under the thread.
+    """
+    if any(p[3] is pa for p in _alive_stuck_probes()):
+        _log("PyAudio instance left open: a stuck mic probe still uses it (DEF-296)")
+        return
+    pa.terminate()
+
+
+def run_bounded(fn: Callable[[], object], name: str, timeout: float) -> tuple[bool, object]:
+    """Run ``fn`` on a worker thread; return ``(finished, result)``.
+
+    For PortAudio calls that can block without a timeout of their own. A worker
+    that misses the deadline is registered as a stuck probe of ``name``.
+    Exceptions raised by ``fn`` are re-raised here.
+    """
+    box: dict[str, object] = {}
+
+    def _work() -> None:
+        try:
+            box["result"] = fn()
+        except Exception as e:
+            box["error"] = e
+
+    t = threading.Thread(target=_work, daemon=True, name=f"mic-select-{name}")
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        _register_stuck_probe(name, t)
+        return False, None
+    if "error" in box:
+        raise box["error"]
+    return True, box.get("result")
+
+
+def last_probe_level(device_name: str) -> int:
+    """Peak level of the most recent probe of this device, 0 if none or failed."""
+    return _last_probe_levels.get(device_name.lower(), 0)
+
+
 def probe_device_level(
     pa: pyaudio.PyAudio,
     index: int,
@@ -498,20 +603,25 @@ def probe_device_level(
 ) -> int:
     """Open a test stream and return the peak audio level (0 on error).
 
-    Runs the pa.open + read loop on a watchdog thread because CoreAudio
-    AUHAL err=-50 (paramErr) leaves PortAudio with a zombie stream: pa.open
-    returns normally (error only printed to stderr) but the first
+    Runs the whole open + read + close sequence on a watchdog thread because
+    CoreAudio AUHAL err=-50 (paramErr) leaves PortAudio with a zombie stream:
+    pa.open returns normally (error only printed to stderr) but the first
     stream.read() then spins forever in Pa_Sleep. Prior to the watchdog
     a single bad probe would freeze the entire main loop (DEF-057).
 
+    The thread owns the stream: only it opens, reads and closes it. After a
+    timeout nothing here touches the stream any more (DEF-296), and a close
+    that hangs cannot block the caller (DEF-297).
+
     Every open outcome is reported to the DEF-209 storm detector.
     """
-    # 15 frames × chunk_size @ 16 kHz ≈ 1.2 s for a healthy probe, plus
-    # the 0.8 s unmute settle. 4 s gives safe margin on the happy path
-    # while still bounding the hang on AUHAL zombie streams.
-    DEADLINE = 4.0
+    key = name.lower()
+    if is_probe_stuck(name):
+        _log(f"  [{index}] {name}: not probed, an earlier probe is still stuck (DEF-296)")
+        _last_probe_levels[key] = 0
+        return 0
 
-    result = {"level": 0, "err": None, "stream": None}
+    result = {"level": 0, "err": None}
     done = threading.Event()
 
     # Mute output while probing to hide the A2DP→HFP pop. Use the OS mute
@@ -538,13 +648,13 @@ def probe_device_level(
             _probe_was_muted = None
 
     def _probe() -> None:
+        s = None
         try:
             s = pa.open(
                 format=pyaudio.paInt16, channels=1,
                 rate=sample_rate, input=True,
                 input_device_index=index, frames_per_buffer=chunk_size,
             )
-            result["stream"] = s
             record_pa_open_success()
             max_level = 0
             for _ in range(frames):
@@ -555,39 +665,39 @@ def probe_device_level(
                 max_level = max(max_level, int(np.abs(data).max()))
             result["level"] = max_level
         except Exception as e:
-            if result["stream"] is None:
+            if s is None:
                 record_pa_open_failure(name, e)
             result["err"] = repr(e)
         finally:
-            done.set()
-
-    t = threading.Thread(target=_probe, daemon=True, name=f"probe-{name}")
-    t.start()
-    try:
-        if not done.wait(timeout=DEADLINE):
-            _log(f"  [{index}] {name}: PROBE TIMEOUT ({DEADLINE}s) — AUHAL zombie (err=-50?), abandoning thread")
-            # Best-effort close; may no-op or raise on a broken stream.
-            s = result.get("stream")
             if s is not None:
                 try:
                     s.close()
                 except Exception:
                     pass
+            done.set()
+
+    # 15 frames × chunk_size @ 16 kHz ≈ 1.2 s for a healthy probe plus open and
+    # close. 4 s gives safe margin on the happy path while still bounding the
+    # hang on AUHAL zombie streams.
+    t = threading.Thread(target=_probe, daemon=True, name=f"probe-{name}")
+    t.start()
+    try:
+        if not done.wait(timeout=PROBE_DEADLINE_SECS):
+            _register_stuck_probe(name, t, pa)
+            _log(
+                f"  [{index}] {name}: PROBE TIMEOUT ({PROBE_DEADLINE_SECS}s) — AUHAL "
+                f"zombie (err=-50?), leaving its thread and stream alone"
+            )
             return 0
+        _last_probe_levels[key] = result["level"]
         if result["err"]:
+            _probe_error_devices.add(key)
             _log(f"  [{index}] {name}: error - {result['err']}")
             return 0
+        _probe_error_devices.discard(key)
         _log(f"  [{index}] {name}: max_level={result['level']}")
         return result["level"]
     finally:
-        s = result.get("stream")
-        if s is not None and not done.is_set():
-            pass  # thread still owns the stream, don't double-close
-        elif s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
         if _probe_was_muted is False:
             time.sleep(0.8)
             try:
@@ -887,18 +997,20 @@ def is_device_cooled_down(device_name: str) -> bool:
     return (time.time() - ts) < _get_adaptive_cooldown(key)
 
 
-def clear_device_cooldown(device_name: str) -> None:
+def clear_device_cooldown(device_name: str, why: str = "confirmed working") -> None:
     """Clear cooldown for a single device after it produced real audio.
 
     Call this when a device is confirmed working (e.g. successful PTT recording)
-    to allow hotplug scan to select it again immediately.
+    to allow hotplug scan to select it again immediately. ``why`` names any
+    other reason to start over, such as a replug.
     """
     key = device_name.lower()
     had_cooldown = key in _device_cooldowns
     _device_cooldowns.pop(key, None)
     _device_failure_counts.pop(key, None)
+    _probe_error_devices.discard(key)
     if had_cooldown:
-        _log(f"Device '{device_name}' cooldown cleared (confirmed working)")
+        _log(f"Device '{device_name}' cooldown cleared ({why})")
 
 
 def clear_device_cooldowns() -> None:
@@ -916,6 +1028,7 @@ def clear_device_cooldowns() -> None:
     count = len(_device_cooldowns)
     _device_cooldowns.clear()
     _device_failure_counts.clear()
+    _probe_error_devices.clear()
     if count:
         _log(f"Device cooldowns cleared ({count} device(s) released)")
 

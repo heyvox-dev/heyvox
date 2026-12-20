@@ -106,7 +106,8 @@ def _default_sigchld():
 def test_e2e_watchdog_kills_wedged_parent(tmp_path, _default_sigchld):
     hb_file = tmp_path / "heartbeat"  # never written → permanent "init wedge"
     lock_file = tmp_path / "watchdog.lock"
-    env = dict(os.environ, HEYVOX_WATCHDOG_LOCK=str(lock_file))
+    env = dict(os.environ, HEYVOX_WATCHDOG_LOCK=str(lock_file),
+               HEYVOX_DIAGNOSTICS_DIR=str(tmp_path / "diagnostics"))
 
     fake_parent = subprocess.Popen(["sleep", "60"])
     watchdog = None
@@ -124,7 +125,7 @@ def test_e2e_watchdog_kills_wedged_parent(tmp_path, _default_sigchld):
             stderr=subprocess.STDOUT,
             text=True,
         )
-        deadline = time.time() + 10.0
+        deadline = time.time() + 40.0  # includes the stack sample
         while fake_parent.poll() is None and time.time() < deadline:
             time.sleep(0.1)
         assert fake_parent.poll() is not None, "watchdog never killed the wedged parent"
@@ -132,6 +133,10 @@ def test_e2e_watchdog_kills_wedged_parent(tmp_path, _default_sigchld):
         out, _ = watchdog.communicate(timeout=10.0)
         assert watchdog.returncode == 0, f"watchdog did not exit cleanly: {out}"
         assert "WEDGE" in out and "SIGKILL" in out
+        # DEF-297: the evidence is taken before the kill.
+        dumps = list((tmp_path / "diagnostics").glob("wedge-*-native.txt"))
+        assert len(dumps) == 1
+        assert "Call graph" in dumps[0].read_text()
     finally:
         for proc in (watchdog, fake_parent):
             if proc is not None and proc.poll() is None:
@@ -144,7 +149,8 @@ def test_e2e_second_watchdog_yields_to_lock_holder(tmp_path, _default_sigchld):
     without touching the parent."""
     hb_file = tmp_path / "heartbeat"
     lock_file = tmp_path / "watchdog.lock"
-    env = dict(os.environ, HEYVOX_WATCHDOG_LOCK=str(lock_file))
+    env = dict(os.environ, HEYVOX_WATCHDOG_LOCK=str(lock_file),
+               HEYVOX_DIAGNOSTICS_DIR=str(tmp_path / "diagnostics"))
 
     fake_parent = subprocess.Popen(["sleep", "60"])
     first = None

@@ -27,6 +27,7 @@ from heyvox.audio.keepalive import OutputKeepAlive
 from heyvox.recording import RecordingStateMachine
 from heyvox.constants import (
     RECORDING_FLAG,
+    DIAGNOSTICS_DIR,
     HOTPLUG_RESTART_MARKER,
     MIC_SWITCH_REQUEST_FILE,
     PA_STORM_RESTART_MARKER,
@@ -343,9 +344,10 @@ def _restart_for_hotplug_candidate(
     restart (marker cooldown).
 
     ``reason`` "stale" / "stale-pin" (DEF-282): PortAudio does see the device,
-    but this process's probes of a live USB mic keep failing (zeros or -9986).
-    Same guards; only the log/HUD wording differs, and "stale-pin" re-issues
-    the user's menu pick to the restarted process.
+    but this process's probes of a live USB mic keep failing (zeros or -9986)
+    while a fresh process gets audio from it (DEF-295). Same guards; only the
+    log/HUD wording differs, and "stale-pin" re-issues the user's menu pick to
+    the restarted process.
     """
     # DEF-147: never self-restart for a Bluetooth mic. A BT-HFP device is
     # chronically "live in CoreAudio but absent from PortAudio" as it flaps
@@ -417,6 +419,9 @@ def _restart_for_hotplug_candidate(
     except Exception:
         pass
     _write_hotplug_marker(missed)
+    if reason.startswith("stale"):
+        from heyvox.audio import restart_guard
+        restart_guard.record(missed, reason)  # DEF-295: one per device until a change
     if allow_bluetooth or reason == "stale-pin":
         # DEF-256: the new process starts on mic_priority, which may not list
         # this device; re-issue the user's pin through the menu request file.
@@ -545,12 +550,93 @@ def _maybe_restart_for_stuck_stt(log, hud_send, ctx) -> None:
         ctx.shutdown.set()
 
 
+# DEF-296: a probe thread that is merely slow gets this long to return before
+# the process restarts to get rid of it.
+_STUCK_PROBE_RESTART_SECS = 20.0
+
+# Devices for which "not restarting again" was already logged.
+_stuck_probe_logged: set[str] = set()
+
+
+def _maybe_restart_for_stuck_probe(log, hud_send, ctx) -> None:
+    """Restart the process to get rid of a probe thread stuck in PortAudio.
+
+    DEF-296: the thread cannot be cancelled, and its stream must not be closed
+    under it, so a fresh process image is the only clean state (as in DEF-272).
+    One restart per device until something changes; a device that hangs again
+    right after it stays unprobed in this process instead. Caller gates on idle.
+    """
+    from heyvox.audio import restart_guard
+    from heyvox.audio.mic import stuck_probes
+    stuck = [(n, secs) for n, secs in stuck_probes() if secs >= _STUCK_PROBE_RESTART_SECS]
+    if not stuck:
+        return
+    if all(restart_guard.blocked(name) for name, _secs in stuck):
+        for name, _secs in stuck:
+            if name not in _stuck_probe_logged:
+                _stuck_probe_logged.add(name)
+                log(
+                    f"PROBE_STUCK: '{name}' hangs again after a restart for it, not "
+                    f"looping; leaving it alone until something changes (DEF-296)"
+                )
+        return
+    names = ", ".join(f"'{name}'" for name, _secs in stuck)
+    log(
+        f"PROBE_STUCK: the mic probe of {names} is still blocked "
+        f"{max(secs for _n, secs in stuck):.0f}s after its timeout; "
+        f"self-restarting while idle (DEF-296)"
+    )
+    try:
+        hud_send({"type": "error", "text": "Mic check hung — restarting"})
+    except Exception:
+        pass
+    for name, _secs in stuck:
+        restart_guard.record(name, "stuck-probe")
+    time.sleep(0.3)
+    _release_singleton()
+    try:
+        os.execv(sys.executable, [sys.executable, "-m", "heyvox.main"])
+    except Exception as exc:
+        log(f"PROBE_STUCK: execv failed ({exc}), falling back to subprocess restart")
+        import subprocess as _sp
+        _sp.Popen([sys.executable, "-m", "heyvox.main"], start_new_session=True)
+        ctx.shutdown.set()
+
+
 # ---------------------------------------------------------------------------
 # DEF-210: main-loop wedge supervisor
 # ---------------------------------------------------------------------------
 
 _WEDGE_RESTART_SECS = 300.0
 _WEDGE_CHECK_INTERVAL = 30.0
+_WEDGE_DUMPS_KEPT = 10
+
+
+def _capture_wedge_stacks(log) -> None:
+    """Write what every thread is doing to DIAGNOSTICS_DIR (DEF-297).
+
+    Two files: the Python stacks, which name the line that blocks, and a
+    ``sample`` of the native stacks, which names the system call. Bounded and
+    best effort: it must not get in the way of the restart.
+    """
+    import faulthandler
+    import glob
+    import subprocess as _sp
+    try:
+        os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
+        base = os.path.join(DIAGNOSTICS_DIR, time.strftime("wedge-%Y%m%d-%H%M%S"))
+        with open(f"{base}-python.txt", "w") as f:
+            faulthandler.dump_traceback(file=f, all_threads=True)
+        log(f"SUPERVISOR: thread stacks written to {base}-*.txt")
+        _sp.run(
+            ["/usr/bin/sample", str(os.getpid()), "1", "-mayDie", "-file", f"{base}-native.txt"],
+            stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=30,
+        )
+        dumps = sorted(glob.glob(os.path.join(glob.escape(DIAGNOSTICS_DIR), "wedge-*.txt")))
+        for old in dumps[:-2 * _WEDGE_DUMPS_KEPT]:
+            os.unlink(old)
+    except Exception as exc:
+        log(f"SUPERVISOR: stack dump incomplete ({type(exc).__name__}: {exc})")
 
 
 def _start_wedge_supervisor(heartbeat: dict, ctx, log, hud_send) -> None:
@@ -587,6 +673,7 @@ def _start_wedge_supervisor(heartbeat: dict, ctx, log, hud_send) -> None:
                 hud_send({"type": "error", "text": "Voice daemon wedged — restarting"})
             except Exception:
                 pass
+            _capture_wedge_stacks(log)
             _release_singleton()
             try:
                 os.execv(sys.executable, [sys.executable, "-m", "heyvox.main"])
@@ -1192,7 +1279,6 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
     # loop if a device stays invisible even after restarting.
     _HOTPLUG_CHECK_INTERVAL = 15.0
     _HOTPLUG_RESTART_COOLDOWN = 300.0
-    _STALE_RESTART_COOLDOWN = 1800.0  # DEF-282 automatic stale-probe restart
     _HOTPLUG_MIN_AGE = 90.0
     _last_hotplug_check = time.time()
     _hotplug_start_time = time.time()
@@ -1646,6 +1732,7 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
             # Proactive silent-mic health check (catches A2DP bad-state without IOError)
             if not _is_rec and not _is_busy:
                 _maybe_restart_for_stuck_stt(log, hud_send, ctx)  # DEF-275
+                _maybe_restart_for_stuck_probe(log, hud_send, ctx)  # DEF-296
                 _hud_ensure_connected()
                 now = time.time()
                 _prev_stream = devices.stream
@@ -1768,20 +1855,14 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
             # the BT HFP probe) is fulfilled here via the guarded restart.
             _manual_hotplug_missed = devices.pop_hotplug_restart_request()
             if _manual_hotplug_missed:
-                # DEF-282: an automatic stale-probe restart gets a long cooldown
-                # — a hardware-muted USB headset also probes as zeros, and one
-                # restart per half hour bounds that cost. A menu pick keeps the
-                # normal one (explicit user intent).
-                _reason = devices.hotplug_restart_reason
+                # A "stale" request (DEF-282) was confirmed by a fresh process
+                # and is limited to one per device by restart_guard (DEF-295).
                 _restart_for_hotplug_candidate(
                     _manual_hotplug_missed, log, hud_send, ctx,
-                    cooldown=(
-                        _STALE_RESTART_COOLDOWN if _reason == "stale"
-                        else _HOTPLUG_RESTART_COOLDOWN
-                    ),
+                    cooldown=_HOTPLUG_RESTART_COOLDOWN,
                     excluded_devices=config.excluded_devices,
                     allow_bluetooth=devices.hotplug_restart_allow_bt,
-                    reason=_reason,
+                    reason=devices.hotplug_restart_reason,
                 )
 
             # After scan, update silence_threshold if device changed.
@@ -2505,6 +2586,8 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
 
 def main() -> None:
     """Main event loop -- loads config, starts PTT, runs wake word detection."""
+    from heyvox import thread_names
+    thread_names.install()  # DEF-296: before the first thread starts
     ensure_run_dirs()
     config = load_config()
 

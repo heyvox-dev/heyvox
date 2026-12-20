@@ -27,6 +27,14 @@ HOTPLUG_RESTART_MARKER = f"{_TMP}/heyvox-hotplug-restart"
 # fixed by more restarts) — it surfaces a banner instead.
 PA_STORM_RESTART_MARKER = f"{_TMP}/heyvox-pa-storm-restart"
 
+# DEF-295/296: per-microphone record of an automatic restart, so a device that
+# a restart did not bring back causes no second one (heyvox/audio/restart_guard.py).
+MIC_RESTART_GUARD_FILE = f"{_TMP}/heyvox-mic-restart-guard.json"
+
+# DEF-297: stack dumps taken before a wedged listener is restarted. Not in the
+# temp dir: macOS clears that, and the evidence is needed days later.
+DIAGNOSTICS_DIR = os.path.expanduser("~/Library/Logs/heyvox")
+
 # DEF-213: out-of-process liveness watchdog (heyvox/watchdog.py child).
 # Startup deadline: init must reach the main loop (first heartbeat write)
 # within this window — the observed init wedge held the GIL for ~1003s, so

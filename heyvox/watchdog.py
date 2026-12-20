@@ -47,6 +47,7 @@ from __future__ import annotations
 import fcntl
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -106,6 +107,28 @@ def _parent_alive(parent_pid: int, poll_pid: bool) -> bool:
         except OSError:
             return False
     return os.getppid() == parent_pid
+
+
+def _sample(pid: int) -> None:
+    """Keep the native stacks of a wedged parent (DEF-297). Best effort.
+
+    A wedge that gets this far holds the GIL, so the in-process supervisor
+    could not take its own dump.
+    """
+    try:
+        folder = os.environ.get("HEYVOX_DIAGNOSTICS_DIR") or os.path.expanduser(
+            "~/Library/Logs/heyvox"
+        )
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, time.strftime("wedge-%Y%m%d-%H%M%S-native.txt"))
+        subprocess.run(
+            ["/usr/bin/sample", str(pid), "1", "-mayDie", "-file", path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=30,
+        )
+        _log(f"native stacks of pid={pid} written to {path}")
+    except Exception as e:
+        _log(f"sampling pid={pid} failed ({type(e).__name__}: {e})")
 
 
 def _hb_mtime(path: str) -> float | None:
@@ -179,6 +202,7 @@ def run(
                 f"relaunches it (DEF-213; SIGTERM would exit 0 = no relaunch, "
                 f"and a GIL-wedged interpreter can't run handlers anyway)"
             )
+            _sample(parent_pid)
             try:
                 os.kill(parent_pid, signal.SIGKILL)
             except OSError as e:

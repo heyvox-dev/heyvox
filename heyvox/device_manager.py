@@ -26,9 +26,15 @@ from heyvox.audio.mic import (
     clear_device_cooldown,
     is_builtin_mic,
     is_device_cooled_down,
+    is_probe_stuck,
     is_usb_transport,
+    last_probe_level,
     probe_device_level,
+    run_bounded,
+    terminate_pa,
 )
+from heyvox.audio import restart_guard
+from heyvox.audio.mic_check import FreshProcessCheck
 from heyvox.audio.bt import BtHfpMixin, mute_output_during_bt_switch as _mute_during_bt_switch
 from heyvox.audio.cues import device_change_cue
 from heyvox.audio.profile import MicProfileManager, MicProfileEntry
@@ -172,6 +178,7 @@ class DeviceManager(BtHfpMixin):
             f"(echo suppression {'inactive' if self.headset_mode else 'active'})"
         )
         self._maybe_surface_demotion(mic_priority)
+        self._report_restart_outcome()
 
         # Initialise AUDIO-13 timer
         self.ctx.last_good_audio_time = time.time()
@@ -313,9 +320,18 @@ class DeviceManager(BtHfpMixin):
     # Stale PortAudio state for one live USB mic (DEF-282)
     # -------------------------------------------------------------------------
 
-    # Consecutive failed upgrade probes before the guarded restart is asked
-    # for. Probes run about once a minute (USB cooldown cap 60 s), so 3 ≈ 3 min.
+    # Consecutive failed upgrade probes before a fresh process is asked whether
+    # the device delivers audio there, and the interval at which it is asked
+    # again. Probes run about once a minute (USB cooldown cap 60 s).
     _STALE_PROBE_RESTART_AFTER = 3
+
+    # Upper bound for the whole probe phase of a switch (DEF-297). Each device
+    # has its own 4 s limit inside; this one covers the calls around it.
+    _PROBE_PHASE_DEADLINE = 20.0
+
+    # DEF-295: the running check, and the last verdict logged per device.
+    _fresh_check: "FreshProcessCheck | None" = None
+    _fresh_verdict: tuple[str, str] = ("", "")
 
     def _stale_restart_eligible(self, name: str) -> bool:
         """True when a failing mic is a live, non-Bluetooth USB input.
@@ -349,23 +365,117 @@ class DeviceManager(BtHfpMixin):
         )
 
     def _note_probe_failure(self, name: str) -> int:
-        """Count a failed upgrade probe; ask for a restart once it repeats."""
+        """Count a failed upgrade probe; every third one starts a check in a
+        fresh process, which decides whether a restart can help (DEF-295)."""
         key = name.lower()
         count = self._probe_failures.get(key, 0) + 1
         self._probe_failures[key] = count
-        if count >= self._STALE_PROBE_RESTART_AFTER and self._stale_restart_eligible(name):
-            self._log(
-                f"[DEF-282] '{name}' failed {count} probes in a row while live in "
-                f"CoreAudio (USB) — PortAudio state likely stale, requesting "
-                f"guarded restart"
-            )
-            self._request_hotplug_restart(name, reason="stale")
+        if (count % self._STALE_PROBE_RESTART_AFTER == 0
+                and self._fresh_check is None
+                and not is_probe_stuck(name)
+                and self._stale_restart_eligible(name)):
+            audio = self.config.audio if self.config else None
+            self._fresh_check = FreshProcessCheck(
+                name,
+                audio.sample_rate if audio else 16000,
+                audio.chunk_size if audio else 1280,
+            ).start()
         return count
+
+    def _poll_fresh_check(self) -> None:
+        """Act on a finished fresh-process check (called from scan()).
+
+        Audio there but not here: this process's PortAudio state is stale
+        (DEF-282), ask for the guarded restart. Nothing there either: the
+        headset is off, muted or connected another way, and a restart cannot
+        help. Check inconclusive: one restart, then none until something
+        changes (see restart_guard).
+        """
+        check = self._fresh_check
+        if check is None or not check.done:
+            return
+        self._fresh_check = None
+        name = check.name
+        if self._probe_failure_count(name) == 0:
+            return  # came back while the check was running
+
+        if check.status == "level" and check.level >= MIN_AUDIO_LEVEL:
+            verdict = "stale"
+            found = f"delivers audio in a fresh process (level={check.level})"
+        elif check.status in ("level", "open-error"):
+            verdict = "silent"
+            found = (
+                f"delivers no audio in a fresh process either "
+                f"({check.detail or f'level={check.level}'})"
+            )
+        else:
+            verdict = "unknown"
+            found = f"could not be checked in a fresh process ({check.status} {check.detail})"
+
+        if verdict == "silent":
+            # The headset itself is quiet now. If it later delivers audio again
+            # only outside this process, that is a new situation.
+            if not is_probe_stuck(name):
+                restart_guard.clear(name)
+            action = "headset off or muted, not restarting; still probing"
+        elif restart_guard.blocked(name):
+            action = "already restarted for it, not again until something changes"
+        else:
+            action = "PortAudio state likely stale, requesting guarded restart"
+            self._request_hotplug_restart(name, reason="stale")
+
+        if self._fresh_verdict != (name, action):
+            self._fresh_verdict = (name, action)
+            self._log(
+                f"[DEF-295] '{name}' failed {self._probe_failure_count(name)} probes "
+                f"here and {found}: {action}"
+            )
 
     def _clear_probe_failures(self, name: str) -> None:
         key = name.lower()
         for k in [k for k in self._probe_failures if key in k or k in key]:
             del self._probe_failures[k]
+        self._fresh_verdict = ("", "")
+
+    def _note_mic_selected(self) -> None:
+        """Start over for the active mic once it has delivered audio."""
+        if last_probe_level(self.dev_name) < MIN_AUDIO_LEVEL:
+            return
+        self._clear_probe_failures(self.dev_name)
+        record = restart_guard.clear(self.dev_name)
+        if record:
+            self._log(
+                f"MIC_RESTART: '{self.dev_name}' delivers audio again, "
+                f"{time.time() - record['ts']:.0f}s after the restart for it "
+                f"({record['reason']})"
+            )
+
+    def _report_restart_outcome(self) -> None:
+        """Log at startup whether a restart for a microphone helped (DEF-295)."""
+        self._note_mic_selected()
+        for name, record in restart_guard.open_records().items():
+            self._log(
+                f"MIC_RESTART: the restart for '{name}' ({record['reason']}) did not "
+                f"help, running on '{self.dev_name}'; no further automatic restart "
+                f"for it until something changes"
+            )
+
+    def _forget_vanished_devices(self) -> None:
+        """A failing device that was unplugged gets a clean slate.
+
+        Read from CoreAudio, because PortAudio's device list is cached.
+        """
+        failing = set(self._probe_failures) | set(restart_guard.open_records())
+        if not failing:
+            return
+        live = get_live_input_device_names()
+        if not live:
+            return  # CoreAudio unavailable: no evidence of a change
+        for name in failing - live:
+            self._log(f"'{name}' was disconnected: forgetting its failed probes")
+            self._clear_probe_failures(name)
+            restart_guard.clear(name)
+            clear_device_cooldown(name, why="disconnected")
 
     # -------------------------------------------------------------------------
     # USB same-device retry (DEF-208)
@@ -435,6 +545,7 @@ class DeviceManager(BtHfpMixin):
             self._maybe_surface_demotion(
                 self.config.mic_priority if self.config else None
             )
+            self._note_mic_selected()
             self._log(
                 f"[usb-retry] same-device reopen recovered: [{idx}] {self.dev_name} "
                 f"(level={level}, DEF-208)"
@@ -496,7 +607,7 @@ class DeviceManager(BtHfpMixin):
             self.stream.close()
         except Exception:
             pass
-        self.pa.terminate()
+        terminate_pa(self.pa)
         time.sleep(0.5)
 
         self.pa = pyaudio.PyAudio()
@@ -665,6 +776,7 @@ class DeviceManager(BtHfpMixin):
         self.ctx.dead_mic_low_chunks = 0
         self._arm_post_switch_grace()  # DEF-132: reset main-loop no-data stall clock
         self._maybe_surface_demotion(mic_priority)
+        self._note_mic_selected()
         return True
 
     # -------------------------------------------------------------------------
@@ -784,7 +896,7 @@ class DeviceManager(BtHfpMixin):
             self.stream.close()
         except Exception:
             pass
-        self.pa.terminate()
+        terminate_pa(self.pa)
         time.sleep(0.5)
 
         self.pa = pyaudio.PyAudio()
@@ -832,6 +944,7 @@ class DeviceManager(BtHfpMixin):
         self._hud_send({"type": "state", "text": f"Mic: {self.dev_name}"})
         self._arm_post_switch_grace()  # DEF-132: reset main-loop no-data stall clock
         self._maybe_surface_demotion(mic_priority)
+        self._note_mic_selected()
         return True
 
     # -------------------------------------------------------------------------
@@ -891,22 +1004,36 @@ class DeviceManager(BtHfpMixin):
         # unless we're actually going to switch. This prevents a periodic click/toc
         # cycle when find_best_mic keeps returning the current device (e.g. because
         # the "better" candidate is deferred).
-        _probe_pa = pyaudio.PyAudio()
-        try:
-            candidate_index = find_best_mic(
-                _probe_pa,
-                mic_priority=mic_priority,
-                sample_rate=sample_rate,
-                chunk_size=chunk_size,
-                require_audio=True,
-                excluded_devices=excluded_devices,
+        def _probe_candidate() -> str | None:
+            probe_pa = pyaudio.PyAudio()
+            try:
+                index = find_best_mic(
+                    probe_pa,
+                    mic_priority=mic_priority,
+                    sample_rate=sample_rate,
+                    chunk_size=chunk_size,
+                    require_audio=True,
+                    excluded_devices=excluded_devices,
+                )
+                return (
+                    probe_pa.get_device_info_by_index(index)['name']
+                    if index is not None else None
+                )
+            finally:
+                terminate_pa(probe_pa)
+
+        # DEF-297: PortAudio and CoreAudio calls in here have no timeout of
+        # their own, so the main loop waits for them only up to a limit.
+        finished, candidate_name = run_bounded(
+            _probe_candidate, target_name, self._PROBE_PHASE_DEADLINE,
+        )
+        if not finished:
+            add_device_cooldown(target_name)
+            self._log(
+                f"Probe: checking '{target_name}' did not return within "
+                f"{self._PROBE_PHASE_DEADLINE:.0f}s, staying on '{self.dev_name}' (DEF-297)"
             )
-            candidate_name = (
-                _probe_pa.get_device_info_by_index(candidate_index)['name']
-                if candidate_index is not None else None
-            )
-        finally:
-            _probe_pa.terminate()
+            return False
 
         if candidate_name and candidate_name == self.dev_name:
             # Probe rejected target_name (silent mic) — register cooldown so
@@ -928,7 +1055,7 @@ class DeviceManager(BtHfpMixin):
             self.stream.close()
         except Exception:
             pass
-        self.pa.terminate()
+        terminate_pa(self.pa)
         self.pa = pyaudio.PyAudio()
         dev_index = find_best_mic(
             self.pa,
@@ -942,7 +1069,7 @@ class DeviceManager(BtHfpMixin):
             self.dev_index = dev_index
             self.dev_name = self.pa.get_device_info_by_index(dev_index)['name']
             self._log(f"Switched to: [{dev_index}] {self.dev_name}")
-            self._clear_probe_failures(self.dev_name)
+            self._note_mic_selected()
             with _mute_during_bt_switch(self.dev_name):
                 self.stream = open_mic_stream(
                     self.pa, dev_index,
@@ -983,7 +1110,8 @@ class DeviceManager(BtHfpMixin):
         is logged (it used to vanish in scan()'s blanket except) and gets the
         same restart when eligible.
         """
-        if (self._probe_failure_count(requested_name) > 0
+        restart_guard.clear(requested_name)  # DEF-295: a pick is a fresh start
+        if ((self._probe_failure_count(requested_name) > 0 or is_probe_stuck(requested_name))
                 and self._stale_restart_eligible(requested_name)):
             self._log(
                 f"[DEF-282] '{requested_name}' failed its last probes in this "
@@ -1034,7 +1162,7 @@ class DeviceManager(BtHfpMixin):
             self.stream.close()
         except Exception:
             pass
-        self.pa.terminate()
+        terminate_pa(self.pa)
         self.pa = pyaudio.PyAudio()
         self.dev_index = target_index
         self.dev_name = self.pa.get_device_info_by_index(target_index)['name']
@@ -1084,6 +1212,8 @@ class DeviceManager(BtHfpMixin):
         sample_rate = self.config.audio.sample_rate if self.config else 16000
         chunk_size = self.config.audio.chunk_size if self.config else 1280
 
+        self._poll_fresh_check()
+
         # Check pending BT HFP wait (non-blocking, returns early if nothing pending)
         if self._continue_bt_hfp_wait(mic_priority, sample_rate, chunk_size, excluded_devices):
             return  # Switch completed this cycle
@@ -1092,6 +1222,7 @@ class DeviceManager(BtHfpMixin):
             # PortAudio caches the device list — create a temporary instance
             # to discover newly connected devices (e.g. USB/Bluetooth hotplug).
             _dead_names = get_dead_input_device_names()
+            self._forget_vanished_devices()
             _scan_pa = pyaudio.PyAudio()
             try:
                 current_count = _scan_pa.get_device_count()
@@ -1127,6 +1258,7 @@ class DeviceManager(BtHfpMixin):
                     n for n in current_names
                     if prio_name.lower() in n.lower()
                     and not is_device_cooled_down(n)
+                    and not is_probe_stuck(n)
                 ]
                 if matching:
                     if prio_name.lower() in self.dev_name.lower():
@@ -1276,7 +1408,7 @@ class DeviceManager(BtHfpMixin):
             pass
         try:
             if self.pa is not None:
-                self.pa.terminate()
+                terminate_pa(self.pa)
         except Exception:
             pass
         self.stream = None
