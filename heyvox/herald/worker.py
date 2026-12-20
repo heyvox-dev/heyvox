@@ -51,6 +51,7 @@ from heyvox.constants import (
 # Both heyvox.herald.worker (hook path) and heyvox.herald.daemon.watcher
 # (polling path) consume from the same module. See DEFECT-LOG P-producer-parity.
 from heyvox.herald import zonos
+from heyvox.herald.daemon_env import daemon_env
 from heyvox.herald.tts_helpers import (
     MOOD_VOICES,
     detect_mood,
@@ -384,6 +385,7 @@ def _ensure_orchestrator() -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=daemon_env(),
             start_new_session=True,
         )
         log.info("Auto-started Herald orchestrator")
@@ -1181,7 +1183,7 @@ class HeraldWorker:
 
         python_exe = self._find_kokoro_python()
         try:
-            env = os.environ.copy()
+            env = daemon_env()
             try:
                 from heyvox.config import load_config
 
@@ -1323,6 +1325,7 @@ class HeraldWorker:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=open(HERALD_DEBUG_LOG, "a"),
+                env=daemon_env(),
                 start_new_session=True,
             )
         except OSError as exc:
@@ -1411,7 +1414,7 @@ class HeraldWorker:
         if not zonos.is_prepared():
             log.warning("ZONOS is not installed — run: python -m heyvox.herald.zonos prepare")
             return False
-        env = os.environ.copy()
+        env = daemon_env()
         idle = getattr(_tts_config(), "zonos_idle_timeout", None)
         if idle is not None:
             env.setdefault("ZONOS_IDLE_TIMEOUT", str(idle))

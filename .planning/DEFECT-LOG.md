@@ -1260,6 +1260,18 @@
 - **Found by**: live test after the rollout of #99.
 - **Would have caught earlier**: testing all speech entry points (hook, MCP, CLI) with a cold daemon before the rollout, not only the worker.
 
+## DEF-291 — "TTS err" in the menu bar: closing a chat killed the shared voice daemons (FIXED 2026-12-20)
+
+- **Date**: 2026-12-20
+- **Category**: integration
+- **Severity**: S2
+- **Symptom**: the menu bar showed "⚠ TTS err" again and again. Kokoro's process was gone, its PID file and socket were still there.
+- **Root cause**: the first session that speaks starts the Kokoro/ZONOS/Qwen daemons and the orchestrator, and they inherited its whole environment. Orca marks each chat with `ORCA_PROVIDER_TREE` and, when the chat is closed, terminates every process carrying the mark; `start_new_session` does not protect against that. Kokoro gets SIGTERM but waits up to 5 s in `accept`, and is killed before it can remove its files, which the HUD reads as a crash. Since ZONOS speaks the German replies, Kokoro is restarted less often, so the warning stays longer.
+- **Fix**: `heyvox/herald/daemon_env.py`, an allowlist of base variables and daemon settings, used at all four spawn sites. Session marks and session tokens no longer reach the daemons.
+- **Evidence**: closing a chat at 06:50:48.2, Kokoro gone at 06:50:49.1 (Orca trace and system log). Reproduced with Orca's own wrapper: old code terminated 4 of 4 times (3 with leftover files), new code survived 4 of 4.
+- **Found by**: user report with screenshot.
+- **Would have caught earlier**: a test that the environment of a shared daemon holds nothing from the session that started it. `tests/test_def291_daemon_env.py` checks this for every spawn site.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
