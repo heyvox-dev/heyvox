@@ -147,6 +147,7 @@ def _cmd_speak(args):
     Requirement: CLI-05
     """
     import os
+    import subprocess
     import time
 
     from heyvox.audio.tts import speak, start_worker, shutdown
@@ -159,7 +160,7 @@ def _cmd_speak(args):
     start_worker(config, seed_only=True)
 
     text = " ".join(args.text)
-    speak(
+    proc = speak(
         text=text,
         voice=args.voice,
         speed=args.speed,
@@ -169,7 +170,13 @@ def _cmd_speak(args):
     # Herald is a separate process — poll queue + playing PID until drained.
     # Cap at 120s so a stuck queue doesn't hang the CLI forever.
     deadline = time.time() + 120.0
-    # Brief grace so the speak() call's enqueue hits Herald before we check.
+    # Until generation ends the queue is empty and would look drained.
+    if proc is not None:
+        try:
+            proc.wait(timeout=120.0)
+        except subprocess.TimeoutExpired:
+            pass
+    # Brief grace for the orchestrator to pick up the last part.
     time.sleep(0.3)
     while time.time() < deadline:
         queue_empty = True
