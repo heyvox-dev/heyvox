@@ -75,7 +75,7 @@ gh run watch --repo heyvox-dev/heyvox
 ```
 
 `.github/workflows/publish.yml` triggers on any `v*` tag push:
-1. Builds on `macos-14`.
+1. Builds on `macos-15`.
 2. **Verifies the tag matches `pyproject.toml`'s version** and fails the
    build otherwise (`TAG != PY` → `exit 1`) — a real safety net, not just a
    convention.

@@ -126,7 +126,7 @@ Chrome extension + native messaging host. 3-tier fallback:
 - All audio processing stays local (zero cloud dependency)
 - Test on macOS permission edge cases (Accessibility, Microphone, Screen Recording)
 - All MCP logging to stderr (stdout reserved for stdio transport)
-- CI via GitHub Actions on macos-14 (Apple Silicon)
+- CI via GitHub Actions on macos-15 (Apple Silicon)
 
 ### CRITICAL: No app-specific hardcoding
 

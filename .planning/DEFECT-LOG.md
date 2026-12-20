@@ -1227,6 +1227,28 @@
 - **Found by**: log review of refused pastes (issue #87).
 - **Would have caught earlier**: a test that changes the title between capture and paste. DEF-259 had already shown that Orca's description is a placeholder, but the match kept using it as identity.
 
+## DEF-288 — CI never started: runner image macos-14 no longer supported (FIXED 2026-12-20, issue #77)
+
+- **Date**: 2026-12-20 (since at least 2026-11-29)
+- **Category**: config
+- **Severity**: S2
+- **Symptom**: the required check "Lint & Test" ended after 0-1 s; PRs were merged with an admin override, so no test ran in CI for three weeks.
+- **Root cause**: `runs-on: macos-14`; GitHub answers "The configuration 'macos-14-arm64-us-default' is not supported".
+- **Fix**: `macos-15` in ci.yml, install-test.yml and publish.yml.
+- **Found by**: failed check on PR #75, #76 and #99.
+- **Would have caught earlier**: treating a red required check as a defect the first time instead of overriding it.
+
+## DEF-289 — Flaky test: sleep counter also counted other threads (FIXED 2026-12-20)
+
+- **Date**: 2026-12-19
+- **Category**: state-pollution
+- **Severity**: S3
+- **Symptom**: `TestDaemonStartWait::test_default_wait_unchanged` failed now and then in the full suite and passed alone.
+- **Root cause**: patching `heyvox.herald.worker.time.sleep` replaces `time.sleep` for the whole process. Sleeps of threads left over from other tests were counted too; a probe with one background thread reproduced it (322983 instead of 80).
+- **Fix**: the test counts only its own thread, other threads sleep for real.
+- **Found by**: full suite run for PR #99; noted before in issue #77.
+- **Would have caught earlier**: not patching module attributes of the standard library in place; injecting the sleep function instead.
+
 ## Patterns & Process Gaps
 
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
