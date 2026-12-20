@@ -947,10 +947,10 @@ def _setup(config: HeyvoxConfig):
         # source now that unload_secs=86400 keeps the model warm between
         # recordings. Non-blocking: preload_model() spawns a daemon thread;
         # _load_mlx_model is double-guarded against a race with the first
-        # wake-word preload. MLX-only (sherpa has no preload path).
-        if config.stt.local.engine == "mlx":
+        # wake-word preload. sherpa and parakeet load at init instead.
+        if config.stt.local.engine in ("mlx", "cohere"):
             preload_model()
-            log("STT: warming MLX model at startup (start-preload)")
+            log(f"STT: warming {config.stt.local.engine} model at startup (start-preload)")
 
     # Build adapter and create RecordingStateMachine
     ctx.adapter = _build_adapter(config)

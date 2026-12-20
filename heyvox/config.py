@@ -87,14 +87,14 @@ def _default_parakeet_dir() -> str:
 
 
 class STTLocalConfig(BaseModel):
-    """Local STT engine configuration (MLX Whisper, sherpa-onnx Whisper or Parakeet)."""
-    engine: str = Field(default_factory=_default_stt_engine)  # mlx | sherpa | parakeet
+    """Local STT engine configuration (MLX Whisper, sherpa-onnx Whisper, Parakeet or Cohere)."""
+    engine: str = Field(default_factory=_default_stt_engine)  # mlx | sherpa | parakeet | cohere
     mlx_model: str = "mlx-community/whisper-small-mlx"
     model_dir: str = "models/sherpa-onnx-whisper-small"
     language: str = ""
     threads: int = 4
     initial_prompt: str = ""   # rendered glossary from `heyvox learn-vocab` (Phase 16)
-    unload_secs: float = 300.0  # idle seconds before MLX model is unloaded from RAM
+    unload_secs: float = 300.0  # idle seconds before the mlx or cohere model is unloaded
     # engine "parakeet": sherpa-onnx export of NVIDIA Parakeet TDT 0.6B v3
     # (encoder/decoder/joiner .int8.onnx + tokens.txt). Multilingual, no language
     # setting; the glossary becomes hotwords.
@@ -102,6 +102,8 @@ class STTLocalConfig(BaseModel):
     # Re-run with mlx_model when Parakeet returns nothing for real audio
     # (seen once in 23 real dictations, 2026-10-16). Needs mlx-whisper.
     parakeet_fallback: bool = True
+    # engine "cohere": Cohere Transcribe 2 (2B) in its own process, install once:
+    # python -m heyvox.audio.cohere prepare. mlx_model is its fallback.
 
 
 class STTConfig(BaseModel):
@@ -1294,7 +1296,8 @@ stt:
   backend: local           # "local" only for now
 
   local:
-    engine: mlx            # "mlx" (Apple Silicon), "sherpa" (CPU) or "parakeet" (CPU)
+    engine: mlx            # "mlx" (Apple Silicon), "sherpa" (CPU), "parakeet" (CPU)
+                           # or "cohere" (Apple Silicon, macOS 15+, 2.6 GB of memory)
     mlx_model: mlx-community/whisper-small-mlx
     model_dir: models/sherpa-onnx-whisper-small
     # parakeet: model dir with encoder/decoder/joiner.int8.onnx + tokens.txt from
@@ -1302,6 +1305,8 @@ stt:
     # releases, asr-models). Default: <app data>/models/parakeet-tdt-0.6b-v3-int8
     # parakeet_dir: /path/to/parakeet-tdt-0.6b-v3-int8
     # parakeet_fallback: true  # re-run with mlx_model when Parakeet returns nothing
+    # cohere: install once with `python -m heyvox.audio.cohere prepare` (3 GB).
+    # mlx_model takes over when Cohere fails or is not loaded yet.
     language: ""           # Empty = auto-detect. Set to "en" for faster English-only
     threads: 4
 

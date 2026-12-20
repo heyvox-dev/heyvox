@@ -1,11 +1,13 @@
 """
 Speech-to-text engine management for heyvox.
 
-Supports three backends:
+Supports four backends:
 - "mlx": MLX Whisper (Metal GPU, Apple Silicon only) — fast, preferred
 - "sherpa": sherpa-onnx Whisper (CPU, int8 quantized) — universal fallback
 - "parakeet": sherpa-onnx Parakeet TDT 0.6B v3 (CPU, int8) — 2-6x faster than
   german-q4 on short dictations (bench 2026-10-16), glossary as hotwords
+- "cohere": Cohere Transcribe 2 (Metal GPU) in its own process, see
+  heyvox/audio/cohere.py; names corrected from the glossary afterwards
 
 MLX model is lazy-loaded on first use and unloaded after idle timeout
 to free ~855MB of GPU/unified memory when not dictating.
@@ -34,7 +36,7 @@ _TRANSCRIBE_TIMEOUT = 30  # seconds — no transcription should take this long
 # DEF-275: one gate per model. A hung Parakeet decode must not block the MLX
 # fallback, which runs on a different model; one shared gate turned a single
 # bad clip into "every dictation skipped" until the listener was restarted.
-_MODEL_KEYS = ("mlx", "sherpa", "parakeet")
+_MODEL_KEYS = ("mlx", "sherpa", "parakeet", "cohere")
 _orphan_done = {key: threading.Event() for key in _MODEL_KEYS}
 for _ev in _orphan_done.values():
     _ev.set()
@@ -149,9 +151,27 @@ _PARAKEET_CHUNK_SECS = 30.0
 _PARAKEET_CUT_SEARCH_SECS = 5.0  # look this far back from a chunk end for a pause
 # Below this, an empty result is most likely no speech at all — no fallback.
 _PARAKEET_FALLBACK_MIN_SECS = 1.0
-# MLX fallback model stays resident at most this long, not unload_secs (which
-# may be a day): it only serves the rare empty result.
-_PARAKEET_FALLBACK_UNLOAD_SECS = 300.0
+# MLX fallback model (engines parakeet and cohere) stays resident at most this
+# long, not unload_secs (which may be a day): it only serves the rare miss.
+_FALLBACK_UNLOAD_SECS = 300.0
+
+# Cohere state (engine "cohere")
+_cohere = None                        # heyvox.audio.cohere.Service, or None: not usable
+_cohere_names: dict[str, str] = {}    # see heyvox/audio/name_fix.py
+# Which engine produced the last transcript; "cohere" falls back to "mlx".
+_last_engine: str = ""
+# Loading takes 1-6 s and starts with the recording, so a wait here is rare.
+# Going to the MLX model instead would load that one first, which is no faster.
+_COHERE_LOAD_WAIT = 10.0
+# A decode needs about 0.05 s per second of audio. The limit leaves room for a
+# swapped-out model and a busy GPU; after it the worker is killed.
+_COHERE_TIMEOUT_BASE = 15.0
+_COHERE_TIMEOUT_PER_SEC = 0.2
+# Mean token log-probability below which the text counts as invented. Measured
+# 2026-12-20: 36 real dictations -0.17 or better, short commands -0.20, speech
+# 5 dB below noise down to -0.76; sentences invented on tones and constant
+# signals -1.18 to -1.93.
+_COHERE_MIN_CONFIDENCE = -1.0
 
 # MLX lazy-load state
 _mlx_model_id: str = ""
@@ -323,6 +343,10 @@ def preload_model() -> None:
     """
     if _engine == "parakeet":
         return  # loaded at init; MLX is only the lazy fallback
+    if _cohere is not None:
+        # Spawning a process is too slow for the event-tap thread (DEF-284).
+        threading.Thread(target=_start_cohere, daemon=True).start()
+        return
     if _mlx_lock.acquire(blocking=False):
         try:
             if _refresh_idle_timer():
@@ -459,6 +483,93 @@ def _parakeet_transcribe(samples: np.ndarray, sample_rate: int) -> str:
     return " ".join(parts)
 
 
+def _configure_fallback(label: str, mlx_model: str, language: str,
+                        initial_prompt: str, unload_secs: float) -> None:
+    """Set up the MLX model as lazy second engine: like engine "mlx" without
+    preload and with a short idle unload. Same glossary gate (DEF-152)."""
+    global _mlx_model_id, _mlx_load_ref, _mlx_language, _mlx_initial_prompt, _mlx_unload_secs
+    _mlx_model_id = mlx_model
+    _mlx_load_ref = ""
+    _mlx_language = language
+    _mlx_initial_prompt = initial_prompt if _model_supports_glossary(mlx_model) else ""
+    _mlx_unload_secs = min(unload_secs, _FALLBACK_UNLOAD_SECS) \
+        if unload_secs > 0 else _FALLBACK_UNLOAD_SECS
+    _log(f"{label} fallback: {mlx_model} (lazy, unload={int(_mlx_unload_secs)}s)")
+
+
+def _init_cohere(language: str, unload_secs: float) -> bool:
+    """Create the Cohere service. False when it cannot be used on this machine."""
+    global _cohere, _cohere_names
+    from heyvox.audio import cohere, name_fix
+
+    _cohere = None
+    if not cohere.is_prepared():
+        _log("ERROR: Cohere Transcribe is not installed. Run: "
+             f"{sys.executable} -m heyvox.audio.cohere prepare")
+        return False
+    if language and language not in cohere.LANGUAGES:
+        _log(f"ERROR: Cohere Transcribe does not support language {language!r} "
+             f"(supported: {', '.join(cohere.LANGUAGES)})")
+        return False
+    try:
+        _cohere_names = name_fix.load_names()
+    except Exception as e:
+        _log(f"WARNING: no name correction, glossary unreadable: {e}")
+        _cohere_names = {}
+    _cohere = cohere.Service(unload_secs=unload_secs if unload_secs > 0 else 300.0, log=_log)
+    _log(f"Local STT configured (Cohere Transcribe 2, own process, "
+         f"lang={language or 'auto'}, names={len(_cohere_names)}, unload={int(unload_secs)}s)")
+    return True
+
+
+def _start_cohere() -> None:
+    try:
+        _cohere.start()
+    except Exception as e:
+        _log(f"ERROR: could not start Cohere Transcribe: {e}")
+
+
+def _cohere_transcribe(audio: np.ndarray, language: str, sample_rate: int) -> str | None:
+    """Transcribe with Cohere. None: it failed, ask the fallback model.
+
+    An empty or improbable result is final and not passed on. Measured
+    2026-12-20 on 46 badly damaged recordings that Cohere gave up on: Whisper got
+    at best half the words back, in 4 of them, and for 17 others it invented a
+    sentence that passes the text checks.
+    """
+    secs = len(audio) / sample_rate
+    if audio.min() == audio.max():
+        _log("Cohere: constant signal, no speech")
+        return ""
+    if not _wait_for_orphan("cohere", 0.0):
+        _log("ERROR: previous timed-out Cohere transcription still running")
+        return None
+    # A loaded fallback model answers at once; otherwise waiting is faster.
+    load_wait = 0.0 if _mlx_loaded.is_set() else _COHERE_LOAD_WAIT
+    limit = load_wait + _COHERE_TIMEOUT_BASE + _COHERE_TIMEOUT_PER_SEC * secs
+    try:
+        result = _run_with_timeout(
+            lambda: _cohere.transcribe(audio, language, load_wait), limit, key="cohere")
+    except FuturesTimeout:
+        _log(f"ERROR: Cohere transcription timed out after {limit:.0f}s, ending its process")
+        _cohere.kill()  # closes the pipe, which also ends the abandoned thread
+        return None
+    except Exception as e:
+        _log(f"ERROR: Cohere transcription failed: {e}")
+        return None
+    if result.text and result.confidence >= _COHERE_MIN_CONFIDENCE:
+        from heyvox.audio.name_fix import correct_names
+        return correct_names(result.text, _cohere_names, _log)
+    _log(f"Cohere heard no speech in {secs:.1f}s (confidence={result.confidence:.2f}, "
+         f"{len(result.text)} chars discarded)")
+    return ""
+
+
+def last_engine() -> str:
+    """Engine that produced the last transcript ("mlx" after a fallback)."""
+    return _last_engine
+
+
 def init_local_stt(
     engine: str = "mlx",
     mlx_model: str = "mlx-community/whisper-small-mlx",
@@ -475,9 +586,11 @@ def init_local_stt(
 
     For MLX: stores config but does NOT load the model (lazy loading).
     For sherpa and parakeet: loads immediately.
+    For cohere: starts nothing yet; preload_model() starts its process.
 
     Args:
-        engine: "mlx" (Metal GPU), "sherpa" (CPU int8) or "parakeet" (CPU int8).
+        engine: "mlx" (Metal GPU), "sherpa" (CPU int8), "parakeet" (CPU int8)
+            or "cohere" (Metal GPU, own process).
         mlx_model: HuggingFace repo ID for MLX model.
         model_dir: Directory containing sherpa-onnx model files.
         language: Language code (e.g. "en") or "" for auto-detect.
@@ -489,9 +602,10 @@ def init_local_stt(
         parakeet_fallback: Re-run empty Parakeet results with ``mlx_model``.
     """
     global _recognizer, _mlx_model_id, _mlx_language, _log_fn, _mlx_initial_prompt
-    global _mlx_unload_secs, _mlx_load_ref, _engine, _parakeet_fallback
+    global _mlx_unload_secs, _mlx_load_ref, _engine, _parakeet_fallback, _cohere
     _log_fn = log_fn
     _engine = engine
+    _cohere = None
 
     if engine == "parakeet":
         try:
@@ -500,19 +614,18 @@ def init_local_stt(
             _log("ERROR: sherpa-onnx is not installed. Install with: pip install sherpa-onnx>=1.0")
             sys.exit(1)
         _init_parakeet(parakeet_dir, threads, initial_prompt)
-        # Fallback runs the MLX model lazily, like engine "mlx" without preload
-        # and with a short idle unload. Same glossary gate (DEF-152).
         _parakeet_fallback = parakeet_fallback
         if parakeet_fallback:
-            _mlx_model_id = mlx_model
-            _mlx_load_ref = ""
-            _mlx_language = language
-            _mlx_initial_prompt = initial_prompt if _model_supports_glossary(mlx_model) else ""
-            _mlx_unload_secs = min(unload_secs, _PARAKEET_FALLBACK_UNLOAD_SECS) \
-                if unload_secs > 0 else _PARAKEET_FALLBACK_UNLOAD_SECS
-            _log(f"Parakeet fallback on empty result: {mlx_model} "
-                 f"(lazy, unload={int(_mlx_unload_secs)}s)")
+            _configure_fallback("Parakeet", mlx_model, language, initial_prompt, unload_secs)
         return
+
+    if engine == "cohere":
+        if _init_cohere(language, unload_secs):
+            _configure_fallback("Cohere", mlx_model, language, initial_prompt, unload_secs)
+            return
+        # Dictation has to keep working: run as engine "mlx" from here on.
+        _log(f"Using {mlx_model} instead of Cohere Transcribe")
+        _engine = engine = "mlx"
 
     if engine == "mlx":
         _mlx_model_id = mlx_model
@@ -576,7 +689,7 @@ def transcribe_audio(
 
     Args:
         audio_chunks: List of numpy int16 arrays from the mic stream.
-        engine: "mlx" or "sherpa" — must match what init_local_stt used.
+        engine: must match what init_local_stt used.
         mlx_model: HuggingFace repo ID (only used for "mlx" engine).
         language: Language code or "" for auto-detect.
         sample_rate: Sample rate of the audio (Hz).
@@ -584,11 +697,22 @@ def transcribe_audio(
     Returns:
         Transcribed text string (stripped), or "" if audio_chunks is empty.
     """
-    global _mlx_last_use
+    global _mlx_last_use, _last_engine
     if not audio_chunks:
         return ""
 
     audio = np.concatenate(audio_chunks)
+    if engine == "cohere":
+        if _cohere is not None and len(audio):
+            _last_engine = "cohere"
+            answer = _cohere_transcribe(audio, language, sample_rate)
+            if answer is not None:
+                return answer
+            _log(f"Falling back to {_mlx_model_id}")
+        return transcribe_audio(audio_chunks, engine="mlx", mlx_model=_mlx_model_id or mlx_model,
+                                language=language, sample_rate=sample_rate)
+    _last_engine = engine
+
     samples = audio.astype(np.float32) / 32768.0
 
     if engine == "parakeet":
@@ -796,14 +920,15 @@ def transcribe_audio(
 
 
 def model_loaded() -> bool:
-    """Return True if the MLX model is currently loaded in memory.
+    """Return True if the configured engine's model is currently loaded.
 
-    Kept for test_stress.py memory introspection. For engine "parakeet" this
-    reports the Parakeet recognizer (loaded at init) — recording.py uses it as
-    the warm/cold tag of the live engine.
+    recording.py uses it as the warm/cold tag of the live engine, test_stress.py
+    for memory introspection.
     """
     if _engine == "parakeet":
         return _parakeet is not None
+    if _cohere is not None:
+        return _cohere.ready()
     return _mlx_loaded.is_set()
 
 

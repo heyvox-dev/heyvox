@@ -953,11 +953,19 @@ class RecordingStateMachine:
                 self._log(f"Post-STT memory check error: {e}")
             _t_stt_done = time.time()
             # Short model id for log tagging: mlx-community/whisper-large-v3-turbo → large-v3-turbo
-            _stt_model_short = (
-                "parakeet-tdt-0.6b-v3" if self.config.stt.local.engine == "parakeet"
-                else self.config.stt.local.mlx_model.split("/")[-1]
+            from heyvox.audio.stt import last_engine
+            _stt_engine = last_engine() or self.config.stt.local.engine
+            _stt_model_short = {
+                "parakeet": "parakeet-tdt-0.6b-v3",
+                "cohere": "cohere-transcribe-2-2b",
+            }.get(_stt_engine) or (
+                self.config.stt.local.mlx_model.split("/")[-1]
                 .replace("whisper-", "").replace("-mlx", "")
             )
+            # is_garbled reads a slow decode as Whisper repeating itself at
+            # higher temperatures. With engine "cohere" a slow answer means that
+            # a model was still loading, also when the fallback gave the text.
+            _garbled_stt_secs = None if self.config.stt.local.engine == "cohere" else elapsed
             if stop_time:
                 from heyvox.ram_pressure import contention_snapshot
                 self._log(
@@ -972,7 +980,7 @@ class RecordingStateMachine:
             # Log raw STT output for debug
             _save_debug_audio("_stt_result", [], self.config.audio.sample_rate, {
                 "stt_raw": text[:200],
-                "stt_engine": self.config.stt.local.engine,
+                "stt_engine": _stt_engine,
                 "stt_model": _stt_model_short,
                 "stt_warm": _stt_was_warm,
                 "stt_time_s": round(elapsed, 2),
@@ -1084,7 +1092,7 @@ class RecordingStateMachine:
             # catch hallucinations that slip past text-level checks when
             # Whisper's temperature-fallback loop fires (abnormally slow STT).
             _garbled = bool(text) and is_garbled(
-                text, stt_secs=elapsed, audio_secs=duration
+                text, stt_secs=_garbled_stt_secs, audio_secs=duration
             )
             if _garbled:
                 # DEF-199: before discarding, try collapsing emphatic/echo word
@@ -1102,7 +1110,7 @@ class RecordingStateMachine:
                     _rescued != text
                     and looks_coherent(_rescued)
                     and not is_garbled(
-                        _rescued, stt_secs=elapsed, audio_secs=duration
+                        _rescued, stt_secs=_garbled_stt_secs, audio_secs=duration
                     )
                 ):
                     self._log(

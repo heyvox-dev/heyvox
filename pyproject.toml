@@ -121,6 +121,8 @@ heyvox = [
     # Encoded reference recordings for the ZONOS voices
     "herald/voices/*.npy",
     "herald/hooks/*.sh",
+    # Hash-pinned packages of the Cohere Transcribe virtualenv
+    "audio/*.txt",
     # HUD — menu bar brand icons
     "hud/assets/*.png",
     # Hush — browser media control (Chrome extension + native host)
