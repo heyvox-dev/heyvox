@@ -124,6 +124,18 @@ def isolate_flags(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_user_settings(tmp_path, monkeypatch):
+    """DEF-293: the suite must not change the user's settings. set_verbosity()
+    and set_tts_style() write state files and persist into config.yaml."""
+    import heyvox.audio.tts
+
+    monkeypatch.setattr("heyvox.config.CONFIG_FILE", tmp_path / "no-user-config" / "config.yaml")
+    monkeypatch.setattr("heyvox.constants.VERBOSITY_FILE", str(tmp_path / "heyvox-verbosity"))
+    monkeypatch.setattr("heyvox.constants.TTS_STYLE_FILE", str(tmp_path / "heyvox-tts-style"))
+    monkeypatch.setattr(heyvox.audio.tts, "_STYLE_FILE", str(tmp_path / "heyvox-tts-style"))
+
+
+@pytest.fixture(autouse=True)
 def isolate_orca_session_env(monkeypatch):
     """Tests must not talk to a real Orca: describe_cwd() (Herald worker label
     path) is gated on ORCA_AGENT_SESSION_ID, which a session running inside

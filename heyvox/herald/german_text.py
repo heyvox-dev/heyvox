@@ -180,10 +180,57 @@ def prepare(text: str) -> str:
     return apply_lexicon(normalize(text))
 
 
+_MONTHS = (
+    "Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember"
+)
+_DATE_RE = re.compile(r"(?<![\w.])(\d{1,2})\.\s?(\d{1,2})\.(?:\s?(\d{4}))?(?!\w)")
+_DAY_RE = re.compile(rf"(?<![\w.])(\d{{1,2}})\.(?=\s+(?:{_MONTHS})\b)")
+_THOUSANDS_RE = re.compile(r"(?<![\w.,])\d{1,3}(?:\.\d{3})+(?![\w,]|\.\d)")
+_RANGE_RE = re.compile(r"(?<![\w.,-])(\d+)\s?[-–]\s?(\d+)(?![\w,-]|\.\d)")
+_VERSION_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)+(?!\w)")
+_FRACTION_RE = re.compile(r"(?<= Komma )\d+")
+_INTEGER_RE = re.compile(r"(?<![\w.,])[#-]?(\d{1,9})(?![\w]|[.,]\d)")
+
+
+def spell_numbers(text: str) -> str:
+    """Write numbers as German words.
+
+    ZONOS reads digits piecewise ("42" -> "zwei und vierzig"); the written word
+    comes out in one go. A lone "1" stays: only the model sees whether it is
+    "ein", "eine" or "eins". Digits inside identifiers ("q4") stay as well.
+    """
+    try:
+        from num2words import num2words
+    except ImportError:
+        log.warning("num2words is missing, German numbers stay digits")
+        return text
+
+    def word(n: int | str, to: str = "cardinal") -> str:
+        return num2words(int(n), lang="de", to=to)
+
+    def date(m: re.Match) -> str:
+        day, month, year = int(m[1]), int(m[2]), m[3]
+        if not (1 <= day <= 31 and 1 <= month <= 12):
+            return m[0]
+        spoken = f"{word(day, 'ordinal')}n {word(month, 'ordinal')}n"
+        return f"{spoken} {word(year)}" if year else spoken
+
+    text = _DATE_RE.sub(date, text)
+    text = _DAY_RE.sub(lambda m: word(m[1], "ordinal") + "n", text)
+    text = _THOUSANDS_RE.sub(lambda m: m[0].replace(".", ""), text)
+    text = _RANGE_RE.sub(r"\1 bis \2", text)
+    text = _VERSION_RE.sub(lambda m: " Punkt ".join(map(word, m[0].split("."))), text)
+    text = _FRACTION_RE.sub(lambda m: " ".join(map(word, m[0])), text)
+    text = re.sub(r"(?<=[^\W\d])-(?=\d)", " ", text)  # "DEF-290" is not a negative number
+    return _INTEGER_RE.sub(
+        lambda m: m[0] if m[0] == "1" else ("minus " if m[0][0] == "-" else "") + word(m[1]), text
+    )
+
+
 def prepare_zonos(text: str) -> str:
-    """German text preparation for ZONOS3: normalize, then its own lexicon."""
+    """German text preparation for ZONOS3: normalize, numbers, its own lexicon."""
     entries = _load_yaml(_SHIPPED_LEXICON_ZONOS)
     path = _user_lexicon_path("HEYVOX_TTS_LEXICON_DE_ZONOS", USER_LEXICON_NAME_ZONOS)
     if path is not None:
         entries.update(_load_yaml(path))
-    return apply_lexicon(normalize(text), _compile({k: v for k, v in entries.items() if v}))
+    return apply_lexicon(spell_numbers(normalize(text)), _compile({k: v for k, v in entries.items() if v}))

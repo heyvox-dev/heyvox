@@ -881,7 +881,12 @@ class HeraldWorker:
         watcher_thread.start()
         try:
             resp = self._daemon_request(
-                ZONOS_DAEMON_SOCK, {"text": text, "voice": voice, "output": temp_wav}, timeout=90.0,
+                ZONOS_DAEMON_SOCK,
+                {
+                    "text": text, "voice": voice, "output": temp_wav,
+                    "speed": getattr(_tts_config(), "zonos_speed", 1.15),
+                },
+                timeout=90.0,
             )
         except Exception as exc:
             log.warning("ZONOS daemon request failed: %s", exc)

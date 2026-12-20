@@ -250,6 +250,8 @@ class TTSConfig(BaseModel):
     german_engine: str = "qwen"
     # ZONOS voice: "clara" (synthetic, shipped) | "liesel" (Zyphra preset)
     zonos_voice: str = "clara"
+    # Playback speed for ZONOS, pitch unchanged (1.0 = as generated).
+    zonos_speed: float = Field(default=1.15, ge=0.8, le=1.5)
     # Idle seconds before the ZONOS server exits and frees its memory.
     zonos_idle_timeout: int = 600
     # kikiri speaker model: "martin" | "victoria"
