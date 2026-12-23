@@ -609,6 +609,64 @@ class TestEarlyEnqueueWatcherRespectsStop:
         assert os.listdir(queue_dir) == [], "cancelled watcher must not enqueue part 1"
 
 
+class TestPart1NotReplayedAfterPlayback:
+    """DEF-298: the watcher copies part 1 into the queue and leaves temp_wav in
+    place. When generation outlasts part 1's playback (ZONOS: 18s for 66s of
+    audio), the orchestrator has already played and deleted the queue copy by
+    the time _enqueue_remaining_parts runs; the DEF-073 rescue must not take
+    "no part 1 in the queue" as "never enqueued" and queue it a second time."""
+
+    def _run(self, worker, tmp_path, streamed):
+        import threading
+
+        queue_dir = str(tmp_path / "queue")
+        os.makedirs(queue_dir, exist_ok=True)
+        stop_ts_file = str(tmp_path / "herald-stop.ts")  # never created
+        timestamp = "1000000"
+        temp_wav = str(tmp_path / "herald-generating-1.wav")
+        Path(temp_wav).write_bytes(b"RIFF-part1")
+
+        with patch("heyvox.herald.worker.HERALD_QUEUE_DIR", queue_dir), \
+             patch("heyvox.herald.worker.HERALD_STOP_TS_FILE", stop_ts_file):
+            if streamed is not None:
+                import time
+
+                stop = threading.Event()
+                t = threading.Thread(
+                    target=worker._early_enqueue_watcher,
+                    args=(temp_wav, timestamp, stop, streamed),
+                    daemon=True,
+                )
+                t.start()
+                for _ in range(50):
+                    if 1 in streamed:
+                        break
+                    time.sleep(0.05)
+                stop.set()
+                t.join(timeout=2.0)
+                assert 1 in streamed, "watcher should have streamed part 1"
+            # Orchestrator plays part 1 and deletes it from the queue.
+            for name in os.listdir(queue_dir):
+                os.unlink(os.path.join(queue_dir, name))
+            base = temp_wav.replace(".wav", "")
+            Path(f"{base}.part2.wav").write_bytes(b"RIFF-part2")
+            worker._enqueue_remaining_parts(
+                temp_wav, timestamp, parts=2, engine_name="ZONOS", streamed=streamed,
+            )
+        return sorted(os.listdir(queue_dir)), temp_wav, timestamp
+
+    def test_streamed_part1_is_not_rescued_again(self, worker, tmp_path):
+        streamed: set[int] = set()
+        queued, temp_wav, ts = self._run(worker, tmp_path, streamed)
+        assert f"{ts}-01.wav" not in queued, "part 1 was already played; must not be queued again"
+        assert not os.path.exists(temp_wav)
+
+    def test_unstreamed_part1_is_still_rescued(self, worker, tmp_path):
+        """DEF-073 path stays: watcher never saw part 1 -> rescue it."""
+        queued, _, ts = self._run(worker, tmp_path, None)
+        assert f"{ts}-01.wav" in queued
+
+
 # ---------------------------------------------------------------------------
 # DEF-237: CONDUCTOR_SESSION_ID + workspace_id feeding the switch sidecar
 # ---------------------------------------------------------------------------

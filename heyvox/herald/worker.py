@@ -841,9 +841,10 @@ class HeraldWorker:
         }
 
         watcher_stop = threading.Event()
+        streamed: set[int] = set()
         watcher_thread = threading.Thread(
             target=self._early_enqueue_watcher,
-            args=(temp_wav, timestamp, watcher_stop),
+            args=(temp_wav, timestamp, watcher_stop, streamed),
             daemon=True,
         )
         watcher_thread.start()
@@ -865,7 +866,7 @@ class HeraldWorker:
 
         parts = resp.get("parts", 1)
         log.info("Qwen3 generated %d part(s) in %.2fs", parts, resp.get("duration", 0))
-        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "Qwen3")
+        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "Qwen3", streamed)
         return True
 
     def _generate_zonos(self, text: str, voice: str, temp_wav: str, timestamp: str) -> bool:
@@ -873,9 +874,10 @@ class HeraldWorker:
         if not self._ensure_zonos_daemon():
             return False
         watcher_stop = threading.Event()
+        streamed: set[int] = set()
         watcher_thread = threading.Thread(
             target=self._early_enqueue_watcher,
-            args=(temp_wav, timestamp, watcher_stop),
+            args=(temp_wav, timestamp, watcher_stop, streamed),
             daemon=True,
         )
         watcher_thread.start()
@@ -899,7 +901,7 @@ class HeraldWorker:
             return False
         parts = resp.get("parts", 1)
         log.info("ZONOS generated %d part(s) in %.2fs", parts, resp.get("duration", 0))
-        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "ZONOS")
+        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "ZONOS", streamed)
         return True
 
     def _generate_kokoro(
@@ -928,9 +930,10 @@ class HeraldWorker:
 
         # Start early-enqueue watcher for part 1
         watcher_stop = threading.Event()
+        streamed: set[int] = set()
         watcher_thread = threading.Thread(
             target=self._early_enqueue_watcher,
-            args=(temp_wav, timestamp, watcher_stop),
+            args=(temp_wav, timestamp, watcher_stop, streamed),
             daemon=True,
         )
         watcher_thread.start()
@@ -952,7 +955,7 @@ class HeraldWorker:
 
         parts = resp.get("parts", 1)
         log.info("Kokoro generated %d part(s) in %.2fs", parts, resp.get("duration", 0))
-        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "Kokoro")
+        self._enqueue_remaining_parts(temp_wav, timestamp, parts, "Kokoro", streamed)
         return True
 
     def _stop_requested_after(self, started_at: float) -> bool:
@@ -976,6 +979,7 @@ class HeraldWorker:
         timestamp: str,
         parts: int,
         engine_name: str,
+        streamed: set[int] | None = None,
     ) -> None:
         """Move parts 2+ from temp dir into the Herald queue and clean up.
 
@@ -986,6 +990,13 @@ class HeraldWorker:
 
         DEF-229: if the user stopped TTS while this generation was still
         running, discard the remaining parts instead of enqueueing them.
+
+        DEF-298: ``streamed`` holds the part numbers the watcher already
+        put into the queue. Part 1 is copied, not moved, so temp_wav is
+        still here after the watcher enqueued it; once the orchestrator has
+        played and deleted the queue copy, "no part 1 in the queue" no
+        longer means "never enqueued". Rescue only when the watcher did not
+        enqueue part 1, otherwise long generations (ZONOS) play it twice.
         """
         base = temp_wav.replace(".wav", "")
         cancelled = self._stop_requested_after(int(timestamp) / 1000.0)
@@ -1007,7 +1018,13 @@ class HeraldWorker:
 
         part1_name = f"{timestamp}-01.wav"
         part1_dest = os.path.join(HERALD_QUEUE_DIR, part1_name)
-        if not cancelled and not os.path.isfile(part1_dest) and os.path.isfile(temp_wav):
+        already_streamed = streamed is not None and 1 in streamed
+        if (
+            not cancelled
+            and not already_streamed
+            and not os.path.isfile(part1_dest)
+            and os.path.isfile(temp_wav)
+        ):
             try:
                 os.makedirs(HERALD_QUEUE_DIR, exist_ok=True)
                 shutil.move(temp_wav, part1_dest)
@@ -1034,6 +1051,7 @@ class HeraldWorker:
         temp_wav: str,
         timestamp: str,
         stop: threading.Event,
+        enqueued_parts: set[int] | None = None,
     ) -> None:
         """Stream-enqueue WAV parts as they appear during Kokoro generation.
 
@@ -1047,7 +1065,10 @@ class HeraldWorker:
         """
         os.makedirs(HERALD_QUEUE_DIR, exist_ok=True)
         base = temp_wav.replace(".wav", "")
-        enqueued_parts: set[int] = set()
+        # DEF-298: the caller's set, so _enqueue_remaining_parts knows what
+        # was already streamed.
+        if enqueued_parts is None:
+            enqueued_parts = set()
         generation_started = int(timestamp) / 1000.0
 
         for _ in range(300):  # Up to 30 seconds (300 × 0.1s)
