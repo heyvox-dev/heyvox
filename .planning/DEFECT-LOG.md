@@ -1339,6 +1339,17 @@
 - **Found by**: supervisor log (DEF-210).
 - **Would have caught earlier**: a stack dump on wedge from the start (DEF-210 restarted without keeping evidence), and probe tests that block in each PortAudio call instead of only in the read.
 
+## DEF-298 — First sentence of a long German reply played twice (FIXED 2026-12-23)
+
+- **Date**: 2026-12-23
+- **Category**: race
+- **Severity**: S2
+- **Symptom**: Franz heard German replies repeat themselves. Herald log of 2026-12-23 06:01: `-01.wav` played at 06:01:43, then `DEF-073: ZONOS rescued part 1` and the same `-01.wav` again at 06:02:02, between parts 2 and 3. Since 2026-12-19 the rescue fired 170 times (152 ZONOS, 18 Kokoro); 106 of them show part 1 played twice in the log.
+- **Root cause**: the early-enqueue watcher copies part 1 into the queue (`copy2`) and leaves `temp_wav` in place. The DEF-073 rescue in `_enqueue_remaining_parts` decided "watcher missed part 1" from "no part 1 in the queue and `temp_wav` exists". When generation outlasts part 1's playback, the orchestrator has already played and deleted the queue copy, so the check passed and part 1 went into the queue a second time, sorted before part 3. Kokoro rarely outlasts part 1; ZONOS (live since 2026-12-20, about 18 s for 66 s of audio) almost always does.
+- **Fix**: the watcher records the parts it streamed in a set owned by the caller; the rescue runs only if part 1 is not in it. Applies to Kokoro, Qwen and ZONOS.
+- **Found by**: user report ("wird manchmal zweimal gesagt"), confirmed in `herald-debug.log`.
+- **Would have caught earlier**: a test of the rescue with the queue copy already consumed, i.e. a generation slower than playback. The DEF-073 test only covered the fast case. Now `TestPart1NotReplayedAfterPlayback` in `tests/test_herald_worker.py`. A slower engine (ZONOS) changed the timing that the rescue silently depended on; see P-latent-behind-a-bug.
+
 ## Patterns & Process Gaps
 
 - **P-symptom-as-proof** (DEF-295, kin DEF-037): an automatic repair triggered by a symptom that a harmless state also produces (zeros = stale PortAudio or a headset that is off) repeats for as long as the harmless state lasts. **Action item**: before adding an automatic restart or reinit, name the harmless lookalike, test it over hours of simulated time, and limit repeats by "did it help?", not only by elapsed time.
