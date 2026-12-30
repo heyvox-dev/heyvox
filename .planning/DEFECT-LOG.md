@@ -1361,8 +1361,21 @@
 - **Found by**: user report.
 - **Would have caught earlier**: a test of `resolve_lock` with a captured element and no profile; the existing one only asserted that this case fails.
 
+## DEF-300 — Every USB reconnect silenced the cues for 2 minutes, then restarted HeyVox (FIXED 2026-12-30)
+
+- **Date**: 2026-12-30
+- **Category**: state-pollution
+- **Severity**: S2
+- **Symptom** (#89): 45 self-restarts by the DEF-163 watchdog within two days of log. Before each one the cues were silent for 2 minutes; each one also took push-to-talk and Escape away for a few seconds.
+- **Root cause**: PortAudio reads the device list only in the first `Pa_Initialize`; further calls raise a counter (`pa_front.c`). The microphone keeps PyAudio's library initialised, so the "fresh" context of DEF-153 was never fresh: it kept the device ID from before the reconnect and every open failed with -9986. Evidence: all 45 restarts opened the output at once; the only recovery without a restart came in the second in which the microphone rebuilt its own context; reproduced with a private aggregate device recreated under a new ID.
+- **Ruled out**: "headset off, dongle plugged in, a new process does not help either". Then the open after the restart would have failed too. The restarts followed each other because the dongle reconnected again (new device ID each time).
+- **Fix**: the keep-alive stream runs on `sounddevice`, whose wheel ships its own PortAudio library. It is re-initialised before every open, without touching the microphone. The restart is gone; if the output cannot be opened, cues go through afplay and the monitor keeps trying every 5 s.
+- **Found by**: restart count in the live log.
+- **Would have caught earlier**: a DEF-153 test whose fake models PortAudio's init counter. The old fake gave every new `PyAudio()` a fresh device list, so the test proved the assumption instead of the behaviour. DEF-163 then automated the workaround (restart) without asking why a fresh context fails.
+
 ## Patterns & Process Gaps
 
+- **P-fresh-is-not-fresh** (DEF-300, kin DEF-104/DEF-153/DEF-282): recreating a wrapper object does not reset a process-wide native library that counts its users. **Action item**: when "recreate it" does not help but a restart does, read the library's init/terminate source before automating the restart, and let test fakes model that counter.
 - **P-symptom-as-proof** (DEF-295, kin DEF-037): an automatic repair triggered by a symptom that a harmless state also produces (zeros = stale PortAudio or a headset that is off) repeats for as long as the harmless state lasts. **Action item**: before adding an automatic restart or reinit, name the harmless lookalike, test it over hours of simulated time, and limit repeats by "did it help?", not only by elapsed time.
 - **P-latent-behind-a-bug** (DEF-228, exposed by DEF-227/DEF-223): a broken integration hides every defect downstream of it. The stdio MCP server's state-clobbering could not manifest while registration was writing to the wrong file. Repairing an integration therefore ships two changes at once — the fix, and first-ever execution of everything behind it. **Action item**: treat "this path now actually runs" as equivalent to "this path is new" — review and test it accordingly, rather than assuming code that predates the fix is proven.
 - **P-workaround-as-undiagnosed-bug** (DEF-228): the maintainer's shared-HTTP-server setup existed because per-session servers behaved badly, but the underlying defect was never written down — so the default configuration everyone else gets kept the bug. **Action item**: when the maintainer's local setup diverges from the shipped default, treat the divergence as an unfiled defect report and ask what it is compensating for.

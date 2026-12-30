@@ -1732,126 +1732,157 @@ def test_def148_keepalive_wired_and_usb_gated():
     assert "_ka.stop()" in src, "keep-alive must be stopped in cleanup"
 
 
-def test_def148_keepalive_opens_one_stream_and_closes(monkeypatch):
-    pytest.importorskip("pyaudio")
+class _FakeSoundDevice:
+    """sounddevice stand-in with PortAudio's real rule: the device list is read
+    by _initialize() and stays frozen until the library was terminated."""
+
+    def __init__(self):
+        self.live_id = 138       # what CoreAudio has now
+        self.fail = False        # device refuses every open
+        self.snapshot = None
+        self.initialized = 0
+        self.opens, self.closed, self.kwargs = [], 0, None
+        self._initialize()       # as `import sounddevice` does
+
+    def _initialize(self):
+        if self.initialized == 0:
+            self.snapshot = self.live_id
+        self.initialized += 1
+
+    def _terminate(self):
+        if self.initialized == 0:
+            raise RuntimeError("PortAudio not initialized")
+        self.initialized -= 1
+
+    def query_devices(self):
+        return [{"name": "G435", "max_output_channels": 2}]
+
+    def RawOutputStream(self, **kw):  # noqa: N802 — sounddevice's name
+        if self.fail or self.snapshot != self.live_id:
+            raise OSError(-9986, "Internal PortAudio error")
+        self.opens.append(kw["device"])
+        self.kwargs = kw
+        fake = self
+
+        class Stream:
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                fake.closed += 1
+
+        return Stream()
+
+
+@pytest.fixture
+def keepalive_sd(monkeypatch):
+    """(keep-alive, fake sounddevice, {"ids": devices the IO runs on})."""
+    import sys
+
+    from heyvox.audio import output as out_mod
     from heyvox.audio.keepalive import OutputKeepAlive
-    events = []
 
-    class FakeStream:
-        def start_stream(self):
-            events.append("start")
-
-        def stop_stream(self):
-            events.append("stop")
-
-        def close(self):
-            events.append("close")
-
-    class FakePA:
-        def open(self, **kw):
-            events.append("open")
-            return FakeStream()
-
+    sd = _FakeSoundDevice()
+    actual = {"ids": None}
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    monkeypatch.setattr(out_mod, "get_default_output_name", lambda: "G435")
+    monkeypatch.setattr(out_mod, "get_default_output_id", lambda: sd.live_id)
     ka = OutputKeepAlive(lambda m: None)
-    ka._pa = FakePA()  # inject context (DEF-153: keep-alive owns its own PA)
+    monkeypatch.setattr(ka, "_actual_output_device_ids", lambda: actual["ids"])
+    yield ka, sd, actual
+    ka.stop()
+
+
+def test_def148_keepalive_opens_one_stream_and_closes(keepalive_sd):
+    ka, sd, _ = keepalive_sd
     ka._open_stream()
     ka._open_stream()  # idempotent — must NOT open a second stream
-    assert events.count("open") == 1, "DEF-148: only one silent stream at a time"
+    assert sd.opens == [0], "DEF-148: only one silent stream at a time"
     ka._close_stream()
-    assert "close" in events, "DEF-148: stream must be released on close"
+    assert sd.closed == 1, "DEF-148: stream must be released on close"
+
+
+def test_def150_callback_writes_cue_then_silence(keepalive_sd):
+    import numpy as np
+    ka, _, _ = keepalive_sd
+    ka._cue_buf = np.arange(1, 7, dtype=np.int16)
+    out = [bytearray(b"\xff" * 8) for _ in range(3)]
+    for block in out:
+        ka._cb(block, 4, None, None)
+    got = np.frombuffer(b"".join(bytes(b) for b in out), dtype=np.int16)
+    assert got.tolist() == [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]
 
 
 # ---------------------------------------------------------------------------
-# DEF-153: keep-alive wedged forever on a stale PA context after a USB flap.
-# The G535 power-cycled → CoreAudio assigned a new device ID → the PA context
-# captured at daemon start failed every reopen with -9986/-10851 (every 5 s,
-# no recovery), cues silently fell back to afplay — exactly the path the
-# device swallows (DEF-148). The keep-alive must drop its own context on an
-# open failure and recover with a freshly created one on the next tick.
+# DEF-153 / DEF-300: a USB reconnect gives the headset a new CoreAudio device
+# ID. The keep-alive retried on a new PyAudio(), but the microphone keeps that
+# PortAudio library initialised, so the old device list stayed in force and
+# only a process restart (every one also interrupting push-to-talk) helped.
 # ---------------------------------------------------------------------------
 
-def test_def153_keepalive_recreates_pa_context_after_open_failure(monkeypatch):
-    pytest.importorskip("pyaudio")
-    import pyaudio
-    from heyvox.audio.keepalive import OutputKeepAlive
+def test_def300_reconnect_recovers_on_first_attempt_in_process(keepalive_sd):
+    ka, sd, actual = keepalive_sd
+    ka._open_stream()
+    actual["ids"] = [91]  # coreaudiod parked the IO on the built-in speakers
+    sd.live_id = 157      # the dongle is back under a new ID
+    ka._open_stream()
+    assert ka._stream is not None and ka._open_fails == 0
+    assert sd.opens == [0, 0]
+    assert sd.initialized == 1, "init/terminate must stay balanced"
 
-    created = []
 
-    class FakeStream:
-        def start_stream(self):
-            pass
+def test_def300_open_recovers_after_failed_initialize(keepalive_sd):
+    ka, sd, _ = keepalive_sd
+    sd._terminate()  # state left behind when _initialize() itself failed
+    ka._open_stream()
+    assert ka._stream is not None and sd.initialized == 1
 
-        def stop_stream(self):
-            pass
 
-        def close(self):
-            pass
+def test_def300_keepalive_does_not_share_the_microphones_portaudio():
+    import ast
+    import inspect
 
-    class FakePA:
-        def __init__(self):
-            self.stale = len(created) == 0  # first context: stale after USB flap
-            self.terminated = False
-            created.append(self)
+    from heyvox.audio import keepalive
+    imported = {
+        name.name for node in ast.walk(ast.parse(inspect.getsource(keepalive)))
+        if isinstance(node, (ast.Import, ast.ImportFrom)) for name in node.names
+    }
+    assert "pyaudio" not in imported
+    assert "sounddevice" in imported
 
-        def open(self, **kw):
-            if self.stale:
-                raise OSError(-9986, "Internal PortAudio error")
-            return FakeStream()
 
-        def terminate(self):
-            self.terminated = True
+def test_def300_output_fault_never_restarts_the_process():
+    src = _read_main_py()
+    assert ".stale" not in src, "an output fault must not reach os.execv"
 
-    monkeypatch.setattr(pyaudio, "PyAudio", FakePA)
-    ka = OutputKeepAlive(lambda m: None)
-    ka._open_stream()  # stale context → open fails
-    assert ka._stream is None
-    assert created[0].terminated, "DEF-153: stale PA context must be dropped on failure"
-    ka._open_stream()  # next tick → fresh context succeeds
-    assert ka._stream is not None, "DEF-153: fresh context must recover the stream"
-    assert len(created) == 2, "DEF-153: a new PA context must be created after the drop"
-    ka.stop()
-    assert created[1].terminated, "DEF-153: own context must be released on stop"
+
+def test_def300_cue_refresh_leaves_open_keepalive_stream_alone(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from heyvox.audio import cues, keepalive
+    sd = MagicMock()
+    monkeypatch.setattr(cues, "_last_refresh", 0.0)
+    monkeypatch.setattr(keepalive, "_ACTIVE", object())
+    cues._refresh_sounddevice_device_list(sd)
+    sd._terminate.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
 # DEF-214: the DEF-153 open-failure counter only ever logged to
 # herald-debug.log — "no audio, why?" required reading the log after the
 # fact. A real (multi-attempt) stall must surface a HUD banner, escalate to
-# "error" at the 2-minute DEF-104 mark, and clear itself on recovery.
+# "error" at the 2-minute mark, and clear itself on recovery.
 # ---------------------------------------------------------------------------
 
-def test_def214_output_down_banner_fires_after_threshold_and_clears_on_recovery(monkeypatch):
-    pytest.importorskip("pyaudio")
-    import pyaudio
+def test_def214_output_down_banner_fires_after_threshold_and_clears_on_recovery(
+        keepalive_sd, monkeypatch):
     from heyvox.audio import keepalive as ka_mod
-    from heyvox.audio.keepalive import OutputKeepAlive
     from heyvox.hud.surface import HUDSurface
 
-    class FakeStream:
-        def start_stream(self):
-            pass
-
-        def stop_stream(self):
-            pass
-
-        def close(self):
-            pass
-
-    state = {"fail": True}
-
-    class FakePA:
-        def __init__(self):
-            self.terminated = False
-
-        def open(self, **kw):
-            if state["fail"]:
-                raise OSError(-9986, "Internal PortAudio error")
-            return FakeStream()
-
-        def terminate(self):
-            self.terminated = True
-
-    monkeypatch.setattr(pyaudio, "PyAudio", FakePA)
+    ka, sd, _ = keepalive_sd
     banners = []
     monkeypatch.setattr(HUDSurface, "banner", staticmethod(
         lambda level, source, text, ttl_secs=60.0: banners.append((level, source, text))
@@ -1859,33 +1890,22 @@ def test_def214_output_down_banner_fires_after_threshold_and_clears_on_recovery(
     cleared = []
     monkeypatch.setattr(HUDSurface, "clear", staticmethod(lambda source: cleared.append(source)))
 
-    # _open_stream() creates its own PA context lazily (self._pa is None at
-    # __init__) and drops it via _drop_pa() on every failure — so failure is
-    # driven by the shared `state` dict, not a per-instance flag, matching
-    # the DEF-153 test's created-order approach above.
-    ka = OutputKeepAlive(lambda m: None)
-
-    # Below threshold: no banner yet.
+    sd.fail = True
     for _ in range(ka_mod._OUTPUT_DOWN_WARN_THRESHOLD - 1):
         ka._open_stream()
     assert not banners, "DEF-214: must not warn before the threshold (skip single blips)"
 
-    # Threshold reached: warn banner fires exactly once.
     ka._open_stream()
     assert banners == [("warn", "output-down", "Audio output stalled — recovering automatically")]
 
-    # Escalation to 24 failures: error-level banner, and the pre-existing
-    # DEF-104 stale signal must still fire unchanged.
-    for _ in range(24 - ka_mod._OUTPUT_DOWN_WARN_THRESHOLD):
+    for _ in range(ka_mod._OUTPUT_DOWN_ERROR_THRESHOLD - ka_mod._OUTPUT_DOWN_WARN_THRESHOLD):
         ka._open_stream()
-    assert ka.stale.is_set(), "DEF-104: escalation flag must still fire"
-    assert banners[-1] == (
-        "error", "output-down", "Audio output down 2+ min — restarting automatically"
-    )
+    assert banners[1:] == [
+        ("error", "output-down", "Audio output down 2+ min — check the headset")
+    ]
 
-    # Recovery: fresh context succeeds → banner cleared.
-    state["fail"] = False
-    ka._open_stream()
+    sd.fail = False
+    ka._open_stream()  # DEF-300: still trying after the escalation
     assert ka._stream is not None
     assert "output-down" in cleared, "DEF-214: banner must clear on recovery"
 
@@ -1896,88 +1916,39 @@ def test_def214_output_down_banner_fires_after_threshold_and_clears_on_recovery(
 # dongle came back under the same name and PyAudio index, so the DEF-172
 # name/index check saw nothing and every cue played from the internal speaker
 # until a manual restart. The keep-alive must compare against the device
-# coreaudiod actually has its IO on, and reopen on a fresh PA context.
+# coreaudiod actually has its IO on, and reopen on a newly read device list.
 # ---------------------------------------------------------------------------
 
-def _def281_fakes(monkeypatch, actual):
-    pytest.importorskip("pyaudio")
-    import pyaudio
-    from heyvox.audio import output as out_mod
-    from heyvox.audio.keepalive import OutputKeepAlive
-
-    created, opens = [], []
-
-    class FakeStream:
-        def start_stream(self):
-            pass
-
-        def stop_stream(self):
-            pass
-
-        def close(self):
-            pass
-
-    class FakePA:
-        def __init__(self):
-            self.terminated = False
-            created.append(self)
-
-        def get_device_count(self):
-            return 1
-
-        def get_device_info_by_index(self, i):
-            return {"name": "G435", "maxOutputChannels": 2}
-
-        def open(self, **kw):
-            opens.append(kw["output_device_index"])
-            return FakeStream()
-
-        def terminate(self):
-            self.terminated = True
-
-    monkeypatch.setattr(pyaudio, "PyAudio", FakePA)
-    monkeypatch.setattr(out_mod, "get_default_output_name", lambda: "G435")
-    monkeypatch.setattr(out_mod, "get_default_output_id", lambda: 138)
-    ka = OutputKeepAlive(lambda m: None)
-    monkeypatch.setattr(ka, "_actual_output_device_ids", lambda: actual["ids"])
-    return ka, created, opens
-
-
-def test_def281_keepalive_reopens_when_io_drifted_to_other_device(monkeypatch):
-    actual = {"ids": [138]}
-    ka, created, opens = _def281_fakes(monkeypatch, actual)
+def test_def281_keepalive_reopens_when_io_drifted_to_other_device(keepalive_sd):
+    ka, sd, actual = keepalive_sd
+    actual["ids"] = [138]
     ka._open_stream()
     ka._open_stream()  # IO on the default device → no reopen
-    assert len(opens) == 1
+    assert len(sd.opens) == 1
 
     actual["ids"] = [91]  # coreaudiod moved the IO to the built-in speakers
     ka._open_stream()
-    assert len(opens) == 2, "DEF-281: drifted stream must be reopened"
-    assert created[0].terminated, "DEF-281: reopen must use a fresh PA context"
-    assert len(created) == 2
+    assert len(sd.opens) == 2, "DEF-281: drifted stream must be reopened"
+    assert sd.closed == 1
 
     actual["ids"] = None  # API unavailable → unknown is never drift
     ka._open_stream()
-    assert len(opens) == 2
-    ka.stop()
+    assert len(sd.opens) == 2
 
 
-def test_def281_drift_check_backs_off_instead_of_looping(monkeypatch):
+def test_def281_drift_check_backs_off_instead_of_looping(keepalive_sd):
     from heyvox.audio import keepalive as ka_mod
-    actual = {"ids": [91]}  # persistently "wrong" (e.g. API misreads)
-    ka, created, opens = _def281_fakes(monkeypatch, actual)
-    ka._open_stream()
-    for _ in range(10):
+    ka, sd, actual = keepalive_sd
+    actual["ids"] = [91]  # persistently "wrong" (e.g. API misreads)
+    for _ in range(11):
         ka._open_stream()
-    assert len(opens) == 1 + ka_mod._DRIFT_MAX_RECYCLES, \
+    assert len(sd.opens) == 1 + ka_mod._DRIFT_MAX_RECYCLES, \
         "DEF-281: persistent drift must not reopen on every tick"
     ka._close_stream()  # real release → check re-arms
     assert ka._drift_recycles == 0
-    ka.stop()
 
 
 def test_def214_stop_clears_lingering_banner(monkeypatch):
-    pytest.importorskip("pyaudio")
     from heyvox.audio.keepalive import OutputKeepAlive
     from heyvox.hud.surface import HUDSurface
 
