@@ -8,6 +8,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- App profiles for browsers can name pages on which hands-free dictation is also
+  sent (`pages` with `url`, `enter_count`, `enter_modifier: cmd` for pages that
+  submit with Cmd+Return). Only the exact address and multi-line fields count;
+  everywhere else the profile's `enter_count` applies. Holding the push-to-talk
+  key still only inserts.
 - STT engine `cohere` (`stt.local.engine: cohere`): Cohere Transcribe 2 (2B,
   8 bit, 14 languages) on the GPU, in its own process and virtualenv. Install
   once with `python -m heyvox.audio.cohere prepare` (3 GB in the cache folder;
@@ -54,6 +59,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Dictation into an app without an app profile no longer ends on the clipboard
+  with "target is unreachable" (DEF-299). The text goes into the field captured
+  at the start of the recording, and is inserted without Return.
 - `voice_speak` and `heyvox speak` no longer lose the message when the voice
   model has to load first (DEF-290).
 - Long spoken announcements play to the end again. The Herald queue limit

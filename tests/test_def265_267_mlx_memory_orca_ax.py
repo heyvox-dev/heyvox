@@ -149,7 +149,7 @@ def test_type_text_ax_path_submits_via_cgevent_when_frontmost():
             ax_workspace_managed=True,
         ) is True
     ax.assert_called_once_with(snap, "hallo", allow_workspace_managed=True)
-    cg.assert_called_once_with(1)
+    cg.assert_called_once_with(1, "")
     osa.assert_not_called()
 
 
@@ -162,7 +162,7 @@ def test_type_text_ax_path_falls_back_to_osascript_enter_when_not_frontmost():
         type_text("hallo", app_name="Orca", snap=snap, enter_count=1,
                   ax_workspace_managed=True)
     cg.assert_not_called()
-    osa.assert_called_once_with(1, "Orca")
+    osa.assert_called_once_with(1, "Orca", modifier="")
 
 
 def test_orca_default_profile_opts_into_ax():
