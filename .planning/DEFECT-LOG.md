@@ -1350,6 +1350,17 @@
 - **Found by**: user report ("wird manchmal zweimal gesagt"), confirmed in `herald-debug.log`.
 - **Would have caught earlier**: a test of the rescue with the queue copy already consumed, i.e. a generation slower than playback. The DEF-073 test only covered the fast case. Now `TestPart1NotReplayedAfterPlayback` in `tests/test_herald_worker.py`. A slower engine (ZONOS) changed the timing that the rescue silently depended on; see P-latent-behind-a-bug.
 
+## DEF-299 — Dictation fails closed in every app without a profile (FIXED 2026-12-30)
+
+- **Date**: 2026-12-30
+- **Category**: logic
+- **Severity**: S2
+- **Symptom**: dictating into the browser Search (Cockpit chat page) left the transcript on the clipboard: `text_field=True`, then `fail_closed reason=target_unreachable` (10:48 and 10:56).
+- **Root cause**: two layers. `_capture_role_path` compares AX elements with `is`; PyObjC returns a new wrapper per read, so it never finds the leaf and every logged lock had `role_path_hops=0`. Tier 1 therefore never applied. The live-focus proof that replaces it (tier 1b) was reserved for profiles with `activate_on_mismatch`, so an app without a profile had no tier left.
+- **Fix**: tier 1b also runs when there is no profile. Without a profile the text is inserted without Return. Tier 1 itself is unchanged: with `==` it would focus a field by its position in the tree, which proves less than the captured handle.
+- **Found by**: user report.
+- **Would have caught earlier**: a test of `resolve_lock` with a captured element and no profile; the existing one only asserted that this case fails.
+
 ## Patterns & Process Gaps
 
 - **P-symptom-as-proof** (DEF-295, kin DEF-037): an automatic repair triggered by a symptom that a harmless state also produces (zeros = stale PortAudio or a headset that is off) repeats for as long as the harmless state lasts. **Action item**: before adding an automatic restart or reinit, name the harmless lookalike, test it over hours of simulated time, and limit repeats by "did it help?", not only by elapsed time.

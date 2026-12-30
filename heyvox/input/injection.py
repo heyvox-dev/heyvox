@@ -489,8 +489,15 @@ def _ax_set_focused_value(pid: int, text: str) -> bool:
     return False
 
 
-def _post_return_key(count: int = 1) -> bool:
+def _return_keystroke(modifier: str = "") -> str:
+    """AppleScript for one Return press, with Cmd when modifier is "cmd"."""
+    return "keystroke return using command down" if modifier == "cmd" else "keystroke return"
+
+
+def _post_return_key(count: int = 1, modifier: str = "") -> bool:
     """Post `count` Return keypresses via CGEvent (in-process, no subprocess).
+
+    modifier "cmd" posts Cmd+Return.
 
     Goes to the frontmost app. ~5ms vs ~400ms for an osascript `keystroke
     return` — eliminating the second subprocess is what makes the AX paste
@@ -509,6 +516,9 @@ def _post_return_key(count: int = 1) -> bool:
         for i in range(count):
             down = Quartz.CGEventCreateKeyboardEvent(src, _kVK_Return, True)
             up = Quartz.CGEventCreateKeyboardEvent(src, _kVK_Return, False)
+            if modifier == "cmd":
+                Quartz.CGEventSetFlags(down, Quartz.kCGEventFlagMaskCommand)
+                Quartz.CGEventSetFlags(up, Quartz.kCGEventFlagMaskCommand)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
             if i < count - 1:
@@ -713,6 +723,7 @@ def _osascript_type_text(
     enter_count: int = 0,
     enter_delay: float = 0.05,
     focus_shortcut: str = "",
+    enter_modifier: str = "",
 ) -> bool:
     """Paste text via clipboard + Cmd-V (osascript), optionally followed by Enter.
 
@@ -817,7 +828,7 @@ def _osascript_type_text(
     if enter_count > 0:
         keystrokes.append(f"delay {enter_delay}")  # Settle after paste (Electron needs 0.3s)
         for i in range(enter_count):
-            keystrokes.append("keystroke return")
+            keystrokes.append(_return_keystroke(enter_modifier))
             if i < enter_count - 1:
                 keystrokes.append("delay 0.05")
     keystroke_block = "\n        ".join(keystrokes)
@@ -899,7 +910,8 @@ def _osascript_type_text(
     return True
 
 
-def _osascript_press_enter(count: int, app_name: str | None = None, enter_delay: float = 0.2) -> None:
+def _osascript_press_enter(count: int, app_name: str | None = None, enter_delay: float = 0.2,
+                           modifier: str = "") -> None:
     """Press Enter via osascript.
 
     When app_name is provided, targets that process directly via
@@ -910,7 +922,7 @@ def _osascript_press_enter(count: int, app_name: str | None = None, enter_delay:
     _log(f"enter: count={count}, target={app_name or 'frontmost'}")
 
     enter_script = "\n        ".join(
-        ["keystroke return", f"delay {enter_delay}"] * count
+        [_return_keystroke(modifier), f"delay {enter_delay}"] * count
     )
     # Use actual process name from System Events (case-sensitive)
     process_name = _get_frontmost_app() if app_name else None
@@ -967,6 +979,7 @@ def type_text(
     enter_delay: float = 0.05,
     focus_shortcut: str = "",
     ax_workspace_managed: bool = False,
+    enter_modifier: str = "",
 ) -> bool:
     """Insert text into an app, optionally pressing Enter to submit.
 
@@ -992,6 +1005,7 @@ def type_text(
             need ~0.3s for paste to propagate through IPC before Enter can submit.
         ax_workspace_managed: profile.ax_value_paste — lets a workspace-managed
             target use the AX fast-path (DEF-267).
+        enter_modifier: "cmd" submits with Cmd+Return instead of Return.
 
     Returns:
         True on success, False on failure. Error cue is played on failure.
@@ -1019,8 +1033,8 @@ def type_text(
         if enter_count > 0:
             pid = getattr(snap, "app_pid", 0)
             if not (pid and save_frontmost_pid() == pid
-                    and _post_return_key(enter_count)):
-                _osascript_press_enter(enter_count, app_name)
+                    and _post_return_key(enter_count, enter_modifier)):
+                _osascript_press_enter(enter_count, app_name, modifier=enter_modifier)
         return True
 
     _log(f"type_text: using osascript → {app_name or 'frontmost'}"
@@ -1037,6 +1051,7 @@ def type_text(
         enter_count=enter_count,
         enter_delay=enter_delay,
         focus_shortcut=focus_shortcut,
+        enter_modifier=enter_modifier,
     )
 
 

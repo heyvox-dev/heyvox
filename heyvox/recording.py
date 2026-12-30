@@ -871,7 +871,7 @@ class RecordingStateMachine:
             type_text, save_frontmost_pid, _settle_delay_for, app_fast_paste,
             _set_clipboard,
         )
-        from heyvox.input.target import resolve_lock
+        from heyvox.input.target import page_rule_for, resolve_lock
         from heyvox.input.toast import show_failure_toast
         from heyvox.audio.tts import check_voice_command, execute_voice_command
 
@@ -1350,7 +1350,9 @@ class RecordingStateMachine:
             # Profile values take precedence over adapter defaults.
             profile = self.config.get_app_profile(target_app) if target_app else None
             if auto_send:
-                combined_enter = profile.enter_count if profile else adapter.enter_count
+                # DEF-299: Return in an app nobody configured may send or submit
+                # something, so without a profile the text is only inserted.
+                combined_enter = profile.enter_count if profile else 0
             else:
                 combined_enter = 0
             enter_delay = profile.enter_delay if profile else 0.05
@@ -1395,6 +1397,9 @@ class RecordingStateMachine:
                         else:
                             settle = 0.1
                             max_retries = 2
+                        page = page_rule_for(recording_target, profile) if auto_send else None
+                        if page is not None:
+                            combined_enter = page.enter_count
                         paste_ok = type_text(
                             paste_text,
                             app_name=target_app,
@@ -1403,6 +1408,7 @@ class RecordingStateMachine:
                             max_retries=max_retries,
                             enter_count=combined_enter,
                             enter_delay=enter_delay,
+                            enter_modifier=page.enter_modifier if page else "",
                             focus_shortcut="",  # tier-1 success -> input focused
                             ax_workspace_managed=bool(
                                 getattr(profile, "ax_value_paste", False)

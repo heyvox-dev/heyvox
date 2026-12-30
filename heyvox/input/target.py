@@ -31,6 +31,7 @@ import time as _time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 
 # W10 (Fact 4): focus_app is NOT imported. NSRunningApplication bundle-ID
@@ -1180,6 +1181,52 @@ def _live_focus_matches_lock(lock) -> bool:
         return False
 
 
+def _page_address(url: str) -> tuple[str, str, str]:
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower(), parts.path or "/"
+
+
+def page_rule_for(lock, profile):
+    """The profile's page rule for the field that has focus now, or None.
+
+    Reads the address of the innermost web document around the focused element,
+    so an embedded frame counts as its own page. Never raises: when the page
+    cannot be read, the text is inserted but not sent.
+    """
+    rules = getattr(profile, "pages", None)
+    if not rules:
+        return None
+    try:
+        from ApplicationServices import (
+            AXUIElementCopyAttributeValue,
+            AXUIElementCreateApplication,
+        )
+
+        def _get(element, attr):
+            err, value = AXUIElementCopyAttributeValue(element, attr, None)
+            return value if err == 0 else None
+
+        element = _get(AXUIElementCreateApplication(lock.app_pid), "AXFocusedUIElement")
+        if element is None or str(_get(element, "AXRole") or "") != "AXTextArea":
+            return None
+        for _ in range(_MAX_PARENT_HOPS):
+            element = _get(element, "AXParent")
+            if element is None:
+                return None
+            if str(_get(element, "AXRole") or "") == "AXWebArea":
+                break
+        else:
+            return None
+        address = _page_address(str(_get(element, "AXURL") or ""))
+        for rule in rules:
+            if _page_address(rule.url) == address:
+                _log(f"[page] send rule for {rule.url}")
+                return rule
+    except Exception as e:
+        _log(f"[page] exception: {e!r}")
+    return None
+
+
 def resolve_lock(lock, config=None) -> PasteOutcome:
     """Three-tier ladder: exact lock -> profile shortcut -> fail-closed (SPEC R4).
 
@@ -1312,16 +1359,18 @@ def resolve_lock(lock, config=None) -> PasteOutcome:
             ok=True, element=None, tier_used=2, elapsed_ms=elapsed,
         )
 
-    # Tier 1b: role-path unreachable (deep Chromium tree) and no focus shortcut
-    # — profiles that opt in via activate_on_mismatch can still prove the live
-    # focused field is the captured one by its tie-breakers. The caller pastes
-    # into the focused field (tier 2 flow without a shortcut).
+    # Tier 1b: role-path unreachable and no focus shortcut — the live focused
+    # field can still be proven to be the captured one. The caller pastes into
+    # the focused field (tier 2 flow without a shortcut). Profiles opt in via
+    # activate_on_mismatch; an app without a profile has no other way to get its
+    # text (DEF-299: every one of them failed closed with target_unreachable).
     if (
-        profile
-        and not profile.focus_shortcut
-        and getattr(profile, "activate_on_mismatch", False)
-        and _live_focus_matches_lock(lock)
-    ):
+        profile is None
+        or (
+            not profile.focus_shortcut
+            and getattr(profile, "activate_on_mismatch", False)
+        )
+    ) and _live_focus_matches_lock(lock):
         elapsed = int((_time.time() - _t0) * 1000)
         _log(
             f"[PASTE] tier_used=2 (live-focus match) "

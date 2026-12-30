@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from platformdirs import user_config_dir, user_data_dir
@@ -432,6 +432,23 @@ class WorkspaceSwitchConfig(BaseModel):
         return v
 
 
+class PageRuleConfig(BaseModel):
+    """A web page in a browser where hands-free dictation is also sent.
+
+    Lets a browser profile stay on "insert only" (enter_count 0) while single
+    pages submit. Applies only to multi-line fields: single-line inputs on the
+    same page are searches, names or one of several answers.
+    """
+    # Scheme, host, port and path must match exactly; query and fragment are ignored.
+    url: str
+
+    # Number of Return presses after pasting on this page.
+    enter_count: int = 1
+
+    # "cmd" sends Cmd+Return, for pages where plain Return is a line break.
+    enter_modifier: Literal["", "cmd"] = ""
+
+
 class AppProfileConfig(BaseModel):
     """Per-application behavior profile for text injection.
 
@@ -519,6 +536,10 @@ class AppProfileConfig(BaseModel):
     # before fail-closed. Useful for apps that auto-focus their composer on
     # activation (Slack) but lack a deterministic focus keystroke.
     activate_on_mismatch: bool = False
+
+    # Browsers: pages where hands-free dictation is sent, overriding enter_count.
+    # Not used by profiles with a focus_shortcut.
+    pages: list[PageRuleConfig] = []
 
     @model_validator(mode="after")
     def _legacy_workspace_provider(self):
@@ -1275,6 +1296,10 @@ transcription_prefix: ""   # Prepend this text to every transcription
 #     is_electron: true       # Electron/Tauri app (affects AX tree traversal)
 #     settle_delay: 0.3       # Seconds to wait after activating before pasting
 #     has_workspace_detection: false  # Supports workspace/tab detection via AX+DB
+#     pages:                  # Browsers: also send on these pages (hands-free only)
+#       - url: http://127.0.0.1:8000/chat  # exact address, query is ignored
+#         enter_count: 1
+#         enter_modifier: cmd # Cmd+Return; leave out for plain Return
 
 # ---------------------------------------------------------------------------
 # Push-to-talk
