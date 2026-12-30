@@ -59,6 +59,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Audio cues return within about 5 seconds after a USB headset reconnects
+  instead of 2 minutes, and HeyVox no longer restarts itself for it, so
+  push-to-talk and Escape keep working (#89).
 - Dictation into an app without an app profile no longer ends on the clipboard
   with "target is unreachable" (DEF-299). The text goes into the field captured
   at the start of the recording, and is inserted without Return.

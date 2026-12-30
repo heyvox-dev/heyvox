@@ -92,6 +92,9 @@ def _refresh_sounddevice_device_list(sounddevice) -> None:
     that is still playing.
     """
     global _last_refresh
+    from heyvox.audio import keepalive
+    if keepalive._ACTIVE is not None:
+        return  # DEF-300: the re-init would close the keep-alive's open stream
     with _refresh_lock:
         now = time.monotonic()
         if now - _last_refresh < _REFRESH_MIN_GAP_SECS:

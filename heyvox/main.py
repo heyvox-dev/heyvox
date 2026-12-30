@@ -644,7 +644,7 @@ def _start_wedge_supervisor(heartbeat: dict, ctx, log, hud_send) -> None:
 
     2026-07-10 the daemon wedged at ~21:16 (a PortAudio call never returned)
     and sat dead for 10.75h. Every existing watchdog (DEF-104 hotplug,
-    DEF-163 keepalive-stale, memory) lives INSIDE the main loop, so none of
+    memory) lives INSIDE the main loop, so none of
     them could act. This supervisor is a separate daemon thread watching the
     in-process heartbeat the loop updates every ``_HEARTBEAT_INTERVAL``: no
     update for ``_WEDGE_RESTART_SECS`` means the loop is stuck in a call that
@@ -1751,23 +1751,6 @@ def _run_loop(ctx: AppContext, devices: DeviceManager, recording: RecordingState
                         devices, config, log, hud_send, ctx,
                         cooldown=_HOTPLUG_RESTART_COOLDOWN,
                     )
-
-                # DEF-163: keepalive PA staleness watchdog — auto-restart when
-                # the output stream can't reopen for 2min.
-                _ka = getattr(devices, "keepalive", None)
-                if _ka is not None and _ka.stale.is_set():
-                    log("WATCHDOG: keepalive PA context stale for 2min — auto-restarting to clear it")
-                    hud_send({"type": "error", "text": "Cues silent — restarting"})
-                    time.sleep(0.5)
-                    _release_singleton()
-                    try:
-                        os.execv(sys.executable, [sys.executable, "-m", "heyvox.main"])
-                    except Exception as _ka_exc:
-                        log(f"WATCHDOG: execv failed ({_ka_exc}), falling back to subprocess restart")
-                        import subprocess as _sp
-                        _sp.Popen([sys.executable, "-m", "heyvox.main"],
-                                  start_new_session=True)
-                        ctx.shutdown.set()
 
                 # Memory watchdog -- check footprint every _MEM_CHECK_INTERVAL
                 if now - _last_mem_check >= _MEM_CHECK_INTERVAL:

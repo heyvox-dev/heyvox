@@ -18,12 +18,14 @@ On built-in speakers / Bluetooth / virtual outputs the cold-start delay doesn't
 occur, so the keep-alive stays OFF and ``play_cue_via_stream`` returns False —
 the caller (cues.py) falls back to ``afplay``.
 
-DEF-153: the keep-alive owns its own PortAudio context instead of borrowing the
-DeviceManager's. A context created before a USB device flap (e.g. the G535
-power-cycling) holds a stale CoreAudio device ID — every reopen then fails with
--9986/-10851 forever, cues silently fall back to afplay, and afplay is exactly
-what this device class swallows. On open failure the context is dropped and
-recreated fresh on the next tick (a fresh context resolves the current ID).
+DEF-300: the stream runs on sounddevice, not PyAudio. PortAudio reads the device
+list once, in the first Pa_Initialize; every further one only raises a counter
+until all users have terminated. The microphone holds PyAudio's PortAudio open
+for the life of the process, so a "fresh" PyAudio() here kept the device IDs
+from before a USB reconnect and every open failed with -9986 until HeyVox
+restarted itself. The sounddevice wheel ships its own PortAudio library, which
+nothing else in the listener keeps open: it can be re-initialised at any time
+without touching the microphone.
 """
 
 from __future__ import annotations
@@ -64,11 +66,12 @@ _USB = _fourcc("usb ")                 # kAudioDeviceTransportTypeUSB
 # monitor tick interval defaults to 5.0s (see OutputKeepAlive.__init__), so
 # 3 consecutive open failures ~= 15s of continuous silence before the first
 # warning — long enough to skip a single self-correcting hiccup, far short of
-# the 2-minute DEF-104 escalation below. TTL is generous (2.5min) so the
-# banner survives the typical stall-then-restart cycle even if the explicit
+# the 2-minute escalation below. TTL is generous (2.5min) so the
+# banner does not flicker between ticks and expires by itself if the explicit
 # clear on recovery is somehow missed.
 _OUTPUT_DOWN_WARN_THRESHOLD = 3
 _OUTPUT_DOWN_BANNER_TTL = 150.0
+_OUTPUT_DOWN_ERROR_THRESHOLD = 24  # ~2 min
 
 # DEF-281: cap on consecutive drift-triggered reopens before the check backs off.
 _DRIFT_MAX_RECYCLES = 3
@@ -134,25 +137,23 @@ class OutputKeepAlive:
     a PortAudio callback). Every failure path degrades to "off" / "fall back to
     afplay" rather than raising.
 
-    Owns its own PortAudio context (DEF-153): created lazily on first open,
-    dropped + recreated after an open failure so a stale device ID from a USB
-    flap can't wedge the keep-alive permanently. Never touch the
-    DeviceManager's shared context here — its lifecycle belongs to the mic.
+    Sole user of sounddevice's PortAudio while a stream is open (DEF-300), so it
+    can re-read the device list before every open. It never restarts the
+    process: while the output is down, cues fall back to afplay and the monitor
+    keeps trying.
     """
 
     def __init__(self, log, *, check_interval: float = 5.0,
                  rate: int = 48000, chunk: int = 1024) -> None:
         self._log = log
-        self._pa = None          # own PortAudio context (DEF-153), lazy
         self._open_fails = 0     # consecutive open failures, for log throttle
         self._interval = check_interval
         self._rate = rate
         self._chunk = chunk
         self._stream = None
-        self._bound_index: int | None = None  # PyAudio output_device_index the open stream is bound to
+        self._bound_index: int | None = None  # sounddevice index the open stream is bound to
         self._drift_recycles = 0  # DEF-281: consecutive drift-triggered reopens
         self._stop = threading.Event()
-        self.stale = threading.Event()   # set after 24 consecutive open failures
         self._thread: threading.Thread | None = None
         # Cue playback over the warm stream
         self._cues: dict[str, object] = {}   # name -> int16 ndarray @ rate
@@ -172,7 +173,6 @@ class OutputKeepAlive:
     def stop(self) -> None:
         self._stop.set()
         self._close_stream()
-        self._drop_pa()
         self._clear_output_down()
 
     # -- cue playback over the warm stream --------------------------------
@@ -223,90 +223,85 @@ class OutputKeepAlive:
 
     # -- internal ----------------------------------------------------------
 
-    def _cb(self, in_data, frame_count, time_info, status):
-        import pyaudio
+    def _cb(self, outdata, frame_count, time_info, status) -> None:
         with self._cue_lock:
             buf = self._cue_buf
             if buf is not None:
-                import numpy as np
-                chunk = buf[self._cue_pos:self._cue_pos + frame_count]
-                self._cue_pos += len(chunk)
+                data = buf[self._cue_pos:self._cue_pos + frame_count].tobytes()
+                self._cue_pos += frame_count
                 if self._cue_pos >= len(buf):
                     self._cue_buf = None  # finished
-                if len(chunk) < frame_count:
-                    chunk = np.concatenate(
-                        [chunk, np.zeros(frame_count - len(chunk), dtype=np.int16)]
-                    )
-                return (chunk.tobytes(), pyaudio.paContinue)
-        return (b"\x00" * (frame_count * 2), pyaudio.paContinue)
+            else:
+                data = b""
+        outdata[:] = data.ljust(len(outdata), b"\x00")
 
-    def _resolve_output_index(self):
+    def _resolve_output_index(self, sd):
         """Match the CoreAudio-verified default output device (already
-        confirmed USB by default_output_is_usb()) to its PyAudio index, by
+        confirmed USB by default_output_is_usb()) to its sounddevice index, by
         name + output capability.
 
-        Without this, pa.open(output=True) with no output_device_index falls
-        back to PortAudio's OWN default-device resolution, which can diverge
-        from the live CoreAudio default after device churn — the same class
-        of device object can get silently swapped (e.g. a USB reconnect)
-        without PortAudio's cached notion of "default" following along.
-        Returns None (→ caller falls back to PortAudio's own default,
-        today's original behavior) if resolution fails for any reason.
+        PortAudio's own default-device resolution can diverge from the live
+        CoreAudio default after device churn. Returns None (→ PortAudio's own
+        default) if resolution fails for any reason.
         """
-        if self._pa is None:
-            return None
         try:
             from heyvox.audio.output import get_default_output_name
             name = get_default_output_name()
             if not name:
                 return None
-            for i in range(self._pa.get_device_count()):
-                info = self._pa.get_device_info_by_index(i)
-                if info.get("name") == name and info.get("maxOutputChannels", 0) > 0:
+            for i, info in enumerate(sd.query_devices()):
+                if info.get("name") == name and info.get("max_output_channels", 0) > 0:
                     return i
         except Exception:
             pass
         return None
 
+    @staticmethod
+    def _refresh_device_list(sd) -> None:
+        """Make sounddevice's PortAudio read the current devices (DEF-300).
+
+        Closes every open sounddevice stream, so call it only without one.
+        """
+        try:
+            sd._terminate()
+        except Exception:
+            pass  # not initialised, e.g. after a failed _initialize()
+        sd._initialize()
+
     def _open_stream(self) -> None:
         global _ACTIVE
         try:
-            import pyaudio
-            if self._pa is None:
-                self._pa = pyaudio.PyAudio()
-
-            target_index = self._resolve_output_index()
+            import sounddevice as sd
 
             if self._stream is not None:
+                target_index = self._resolve_output_index(sd)
                 if target_index == self._bound_index:
                     if not self._stream_drifted():
                         return  # still bound to the current default — nothing to do
-                    # DEF-281: same name/index, but coreaudiod has the IO on a
-                    # different physical device. The PA context's device IDs
-                    # predate the reconnect, so reopening on it would land on
-                    # the same wrong device: drop it and resolve fresh.
-                    self._close_stream(reason=None)
-                    self._drop_pa()
-                    self._pa = pyaudio.PyAudio()
-                    target_index = self._resolve_output_index()
                 else:
                     self._drift_recycles = 0  # new binding: DEF-281 check starts over
                     self._log(f"[keepalive] default output device changed under us "
                               f"(index {self._bound_index} -> {target_index}) — recycling stream")
-                    self._close_stream(reason=None)  # recycle log line above already explains it
+                self._close_stream(reason=None)  # already logged above
 
-            self._stream = self._pa.open(
-                format=pyaudio.paInt16, channels=1, rate=self._rate,
-                output=True, output_device_index=target_index,
-                frames_per_buffer=self._chunk,
-                stream_callback=self._cb,
+            self._refresh_device_list(sd)
+            target_index = self._resolve_output_index(sd)
+            stream = sd.RawOutputStream(
+                samplerate=self._rate, blocksize=self._chunk,
+                device=target_index, channels=1, dtype="int16",
+                latency="low", callback=self._cb,
             )
-            self._stream.start_stream()
+            try:
+                stream.start()
+            except Exception:
+                stream.close()
+                raise
+            self._stream = stream
             self._bound_index = target_index
             _ACTIVE = self
             if self._open_fails:
                 self._log(f"[keepalive] stream recovered after "
-                          f"{self._open_fails} failed attempt(s) — fresh PA context (DEF-153)")
+                          f"{self._open_fails} failed attempt(s)")
                 self._clear_output_down()
             self._open_fails = 0
             self._log(f"[keepalive] USB output detected — holding silent stream "
@@ -314,25 +309,19 @@ class OutputKeepAlive:
         except Exception as e:
             self._stream = None
             self._open_fails += 1
-            # DEF-153: a context created before a USB flap holds a stale
-            # CoreAudio device ID — reopen fails with -9986/-10851 forever.
-            # Drop it so the next tick recreates a fresh one (which resolves
-            # the device's CURRENT ID). Log first failure, then 1/min; call
-            # out the DEF-104 escalation if fresh contexts keep failing too.
-            self._drop_pa()
+            # Log the first failure, then 1/min. The next tick starts from a
+            # newly read device list again.
             if self._open_fails == 1 or self._open_fails % 12 == 0:
                 self._log(f"[keepalive] could not open silent stream "
-                          f"(attempt {self._open_fails}, PA context dropped for fresh retry): {e}")
+                          f"(attempt {self._open_fails}, retrying every "
+                          f"{self._interval:.0f}s, cues via afplay): {e}")
             if self._open_fails == _OUTPUT_DOWN_WARN_THRESHOLD:
                 self._surface_output_down(
                     "warn", "Audio output stalled — recovering automatically"
                 )
-            if self._open_fails == 24:
-                self._log("[keepalive] fresh PA contexts keep failing for 2min — "
-                          "process-level PA staleness (DEF-104 class), signalling auto-restart")
-                self.stale.set()
+            if self._open_fails == _OUTPUT_DOWN_ERROR_THRESHOLD:
                 self._surface_output_down(
-                    "error", "Audio output down 2+ min — restarting automatically"
+                    "error", "Audio output down 2+ min — check the headset"
                 )
 
     def _actual_output_device_ids(self) -> list[int] | None:
@@ -346,7 +335,7 @@ class OutputKeepAlive:
 
         Seen 2026-11-29: a USB hub reset dropped the G435 dongle for <1 s;
         coreaudiod moved the open stream to the built-in speakers, the
-        dongle came back under the same name and PyAudio index, and every
+        dongle came back under the same name and PortAudio index, and every
         cue played from the internal speaker until a manual restart. The
         name/index check (DEF-172) cannot see this; coreaudiod's process
         object can. Unknown (API missing, nothing reported) never counts as
@@ -367,8 +356,8 @@ class OutputKeepAlive:
             return False
         self._drift_recycles += 1
         self._log(f"[keepalive] stream IO on device {actual} but default output is "
-                  f"{default_id} (same index {self._bound_index}) — reopening on a "
-                  f"fresh PA context (DEF-281, recycle {self._drift_recycles})")
+                  f"{default_id} (same index {self._bound_index}) — reopening "
+                  f"(DEF-281, recycle {self._drift_recycles})")
         if self._drift_recycles == _DRIFT_MAX_RECYCLES:
             self._log("[keepalive] drift persists after reopen — pausing the "
                       "DEF-281 check until the binding changes")
@@ -407,21 +396,10 @@ class OutputKeepAlive:
         if s is None:
             return
         try:
-            s.stop_stream()
+            s.stop()
             s.close()
             if reason:
                 self._log(reason)
-        except Exception:
-            pass
-
-    def _drop_pa(self) -> None:
-        """Terminate and forget our own PA context (DEF-153). Safe to call
-        with no context; never called while a stream is open on it."""
-        pa, self._pa = self._pa, None
-        if pa is None:
-            return
-        try:
-            pa.terminate()
         except Exception:
             pass
 
