@@ -18,6 +18,7 @@ Requirements: HERALD-01 (producer side), HERALD-02 (Piper normalization)
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ from heyvox.constants import (
 # (polling path) consume from the same module. See DEFECT-LOG P-producer-parity.
 from heyvox.herald import zonos
 from heyvox.herald.daemon_env import daemon_env
+from heyvox.setup.app import is_built, service_python
 from heyvox.herald.tts_helpers import (
     MOOD_VOICES,
     detect_mood,
@@ -381,7 +383,7 @@ def _ensure_orchestrator() -> None:
                 pass  # Stale PID file — start a new one
 
         subprocess.Popen(
-            [sys.executable, "-m", "heyvox.herald.cli", "orchestrator"],
+            [service_python(), "-m", "heyvox.herald.cli", "orchestrator"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1450,7 +1452,7 @@ class HeraldWorker:
             # A second spawn exits on the daemon's own lock, so a race between
             # two workers is harmless: both then wait for the same socket.
             subprocess.Popen(
-                [sys.executable, str(script)],
+                [service_python(), str(script)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=open(HERALD_DEBUG_LOG, "a"),
@@ -1503,6 +1505,10 @@ class HeraldWorker:
         env_python = os.environ.get("KOKORO_DAEMON_PYTHON", "")
         if env_python and os.path.isfile(env_python):
             return env_python
+
+        # HeyVox.app runs this Python, so it only fits if mlx-audio is installed here
+        if is_built() and importlib.util.find_spec("mlx_audio"):
+            return service_python()
 
         # Prefer system python3 — has mlx-audio for Metal GPU acceleration
         pyenv_python = os.path.expanduser("~/.pyenv/shims/python3")

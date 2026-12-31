@@ -96,6 +96,9 @@ def isolate_flags(tmp_path, monkeypatch):
         monkeypatch.setattr("heyvox.main.DIAGNOSTICS_DIR", str(tmp_path / "diagnostics"))
     monkeypatch.setattr("heyvox.audio.level._default_cache_dir", lambda: tmp_path / "cache")
 
+    # An installed HeyVox.app must not change which program tests expect.
+    monkeypatch.setattr("heyvox.setup.app.APP_PATH", tmp_path / "HeyVox.app")
+
     # Patch consumers that imported at module level
     try:
         monkeypatch.setattr("heyvox.audio.tts.RECORDING_FLAG", rec_flag)

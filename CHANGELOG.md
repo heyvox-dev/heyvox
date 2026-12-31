@@ -8,6 +8,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `heyvox build-app` builds HeyVox.app, a small start program around the
+  installed Python. Listener, HUD and speech daemons then appear as "HeyVox"
+  instead of "python3.12" in permission dialogs and the process list, and their
+  permissions no longer apply to other scripts using the same Python. macOS asks
+  for all permissions once after each build. Needs the Command Line Tools and a
+  Python with a shared library.
 - App profiles for browsers can name pages on which hands-free dictation is also
   sent (`pages` with `url`, `enter_count`, `enter_modifier: cmd` for pages that
   submit with Cmd+Return). Only the exact address and multi-line fields count;
