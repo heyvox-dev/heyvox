@@ -9,10 +9,11 @@ Requirements: CLI-01, PROJ-05
 
 import os
 import subprocess
-import sys
+import sysconfig
 from pathlib import Path
 
 from heyvox.constants import LAUNCHD_LABEL, LOG_FILE_DEFAULT
+from heyvox.setup.app import service_python
 
 
 PLIST_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -23,8 +24,8 @@ GUI_DOMAIN = f"gui/{os.getuid()}"
 def write_plist() -> Path:
     """Generate and write the launchd plist file for the heyvox service.
 
-    Uses sys.executable so the plist always points to the current Python
-    environment (avoids hardcoded paths and venv pitfalls).
+    Runs HeyVox.app if it was built for the current Python environment
+    (`heyvox build-app`), else that Python itself.
 
     Returns:
         Path to the written plist file.
@@ -32,7 +33,7 @@ def write_plist() -> Path:
     PLIST_DIR.mkdir(parents=True, exist_ok=True)
 
     # Build PATH: include the Python binary's directory so vox CLI is available
-    python_bin_dir = str(Path(sys.executable).parent)
+    python_bin_dir = sysconfig.get_path("scripts")
     env_path = f"{python_bin_dir}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
     # WorkingDirectory = the repo root so `python -m heyvox.main` resolves correctly
@@ -47,7 +48,7 @@ def write_plist() -> Path:
     <string>{LAUNCHD_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{sys.executable}</string>
+        <string>{service_python()}</string>
         <string>-m</string>
         <string>heyvox.main</string>
     </array>

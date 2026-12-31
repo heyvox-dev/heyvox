@@ -50,6 +50,21 @@ def _cmd_restart(args):
         sys.exit(1)
 
 
+def _cmd_build_app(args):
+    """Build HeyVox.app so macOS names the services "HeyVox" instead of "python"."""
+    from heyvox.setup import app
+    try:
+        built = app.build()
+    except app.BuildError as exc:
+        print(f"Not built: {exc}")
+        sys.exit(1)
+    if not built:
+        print(f"Up to date: {app.APP_PATH}")
+        return
+    print(f"Built: {app.APP_PATH}")
+    print("Run `heyvox setup` to write the service file, then grant HeyVox its permissions in System Settings.")
+
+
 def _cmd_status(args):
     """Show full HeyVox system status.
 
@@ -1232,6 +1247,11 @@ def main():
     # restart
     sub_restart = subparsers.add_parser("restart", help="Restart the heyvox listener")
     sub_restart.set_defaults(func=_cmd_restart)
+
+    # build-app
+    sub_build_app = subparsers.add_parser(
+        "build-app", help="Build HeyVox.app so macOS shows the services as HeyVox instead of python")
+    sub_build_app.set_defaults(func=_cmd_build_app)
 
     # status
     sub_status = subparsers.add_parser("status", help="Show heyvox status")
